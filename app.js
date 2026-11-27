@@ -17,7 +17,11 @@
   const PRAZO_TROCA = PRAZO_H * 3600e3;
   const msgPrazo = (acao) => `${acao === 'cancelar' ? 'Cancelamento' : 'Troca'} só até ${PRAZO_H} horas antes do turno. Para ${acao} agora, fale com a coordenação.`;
   const KEY_TOKEN = 'escala-turismo:coordenacao';
+  const KEY_JA_COORD = 'escala-turismo:aparelho-da-coordenacao';
   const LOCAL_EVENTO = C.localDoEvento || C.cidade || 'Guarapuava';
+  const PONTO = C.coordenadasDoEvento && Number.isFinite(+C.coordenadasDoEvento.lat) && Number.isFinite(+C.coordenadasDoEvento.lng)
+    ? { lat: +C.coordenadasDoEvento.lat, lng: +C.coordenadasDoEvento.lng } : null;
+  const RAIO = Math.max(30, +C.raioDoEventoMetros || 150);
 
   /* ---------------- utilidades ---------------- */
   const $ = (s, el = document) => el.querySelector(s);
@@ -27,6 +31,45 @@
   const normaliza = (s) => String(s || '').normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase().trim().replace(/\s+/g, ' ');
   const limpaNome = (s) => String(s || '').trim().replace(/\s+/g, ' ');
   const limpaMatricula = (s) => String(s || '').replace(/[^0-9A-Za-z]/g, '').toUpperCase();
+
+  /* ---------------- localização (GPS) ---------------- */
+  function distanciaM(lat1, lng1, lat2, lng2) {
+    const r = Math.PI / 180, R = 6371000;
+    const a = Math.sin((lat2 - lat1) * r / 2) ** 2 + Math.cos(lat1 * r) * Math.cos(lat2 * r) * Math.sin((lng2 - lng1) * r / 2) ** 2;
+    return 2 * R * Math.asin(Math.sqrt(a));
+  }
+  const fmtDist = (m) => (m < 1000 ? `${Math.max(10, Math.round(m / 10) * 10)} m` : `${(m / 1000).toFixed(1).replace('.', ',')} km`);
+  // Situação da foto em relação ao local da escala: { tem, dentro (true/false/null), dist }
+  function situacaoLocal(lat, lng, prec) {
+    if (lat == null || lng == null) return { tem: false, dentro: null, dist: null };
+    if (!PONTO) return { tem: true, dentro: null, dist: null };
+    const dist = distanciaM(PONTO.lat, PONTO.lng, lat, lng);
+    return { tem: true, dentro: dist <= RAIO + Math.min(+prec || 0, 100), dist };
+  }
+  const textoSituacao = (s, curto) => (!s.tem ? 'Sem localização' : s.dentro == null ? 'Localização registrada' : s.dentro ? (curto ? 'No local' : 'No local da escala') : curto ? `Fora do local · ${fmtDist(s.dist)}` : `Fora do local da escala (a ${fmtDist(s.dist)})`);
+  const linkMapa = (lat, lng) => `https://www.google.com/maps?q=${(+lat).toFixed(6)},${(+lng).toFixed(6)}`;
+  // Endereço aproximado do ponto (OpenStreetMap). Se não responder em 4 s, fica sem endereço.
+  async function enderecoDe(lat, lng) {
+    if (C.buscarEndereco === false || !window.fetch) return null;
+    const ctl = window.AbortController ? new AbortController() : null;
+    const t = setTimeout(() => ctl && ctl.abort(), 4000);
+    try {
+      const u = `https://nominatim.openstreetmap.org/reverse?format=jsonv2&zoom=18&addressdetails=1&accept-language=pt-BR&lat=${lat.toFixed(6)}&lon=${lng.toFixed(6)}`;
+      const r = await fetch(u, ctl ? { signal: ctl.signal } : {});
+      if (!r.ok) return null;
+      const j = await r.json();
+      const a = j.address || {};
+      const rua = a.road || a.pedestrian || a.footway || a.square || a.place || '';
+      const bairro = a.suburb || a.neighbourhood || a.quarter || a.city_district || '';
+      const principal = j.name && j.name !== rua ? j.name : rua ? rua + (a.house_number ? ', ' + a.house_number : '') : '';
+      const txt = [principal, bairro].filter(Boolean).join(' · ') || String(j.display_name || '').split(',').slice(0, 2).join(',').trim();
+      return txt ? txt.slice(0, 70) : null;
+    } catch (e) {
+      return null;
+    } finally {
+      clearTimeout(t);
+    }
+  }
 
   const SEM = ['dom', 'seg', 'ter', 'qua', 'qui', 'sex', 'sáb'];
   const SEM_LONGO = ['domingo', 'segunda-feira', 'terça-feira', 'quarta-feira', 'quinta-feira', 'sexta-feira', 'sábado'];
@@ -133,7 +176,7 @@
       editar: (id, pin, p) => rpc('editar_turno', { p_id: id, p_pin: pin, p_data: p.data, p_local: p.local, p_inicio: p.inicio, p_fim: p.fim, p_nome: p.nome, p_vagas: p.vagas }),
       cancelar: (id, pin) => rpc('cancelar_turno', { p_id: id, p_pin: pin }),
       conferirCheckin: (id, pin) => rpc('conferir_checkin', { p_id: id, p_pin: pin }),
-      checkin: (id, pin, f) => rpc('registrar_checkin', { p_id: id, p_pin: pin, p_foto: f.foto, p_thumb: f.thumb }),
+      checkin: (id, pin, f) => rpc('registrar_checkin', { p_id: id, p_pin: pin, p_foto: f.foto, p_thumb: f.thumb, p_lat: f.lat ?? null, p_lng: f.lng ?? null, p_precisao: f.precisao ?? null, p_endereco: f.endereco || null }),
       fotoPresenca: (id, cred, mini) => rpc('foto_presenca', { p_escala: id, p_pin: cred.pin || null, p_token: cred.token || null, p_miniatura: !!mini }),
       entrarCoordenacao: (pin) => rpc('entrar_coordenacao', { p_pin: pin }),
       sairCoordenacao: (token) => rpc('sair_coordenacao', { p_token: token }),
@@ -283,7 +326,8 @@
         const agora = new Date().toISOString();
         const ck = { id: novoId(), escala_id: id, criado_em: agora };
         db.checkins.unshift(ck);
-        db.fotos[id] = { foto: f.foto, thumb: f.thumb, hash: h, criado_em: agora };
+        const temGeo = Number.isFinite(f.lat) && Number.isFinite(f.lng);
+        db.fotos[id] = { foto: f.foto, thumb: f.thumb, hash: h, criado_em: agora, lat: temGeo ? f.lat : null, lng: temGeo ? f.lng : null, precisao_m: temGeo ? f.precisao ?? null : null, endereco: temGeo ? (f.endereco || null) : null };
         return salvar(db) || { ok: true, id: ck.id, criado_em: agora };
       },
       async fotoPresenca(id, cred, mini) {
@@ -295,7 +339,7 @@
         }
         const f = db.fotos[id];
         if (!f) return err('Esse turno não tem foto de presença.');
-        return { ok: true, foto: mini ? f.thumb : f.foto, criado_em: f.criado_em };
+        return { ok: true, foto: mini ? f.thumb : f.foto, criado_em: f.criado_em, lat: f.lat ?? null, lng: f.lng ?? null, precisao_m: f.precisao_m ?? null, endereco: f.endereco || null };
       },
       async entrarCoordenacao(pin) {
         if (pin !== ADMIN) return err('PIN da coordenação incorreto.');
@@ -307,7 +351,7 @@
       async fotosDoDia(token, data) {
         const db = ler(); if (!coordOk(db, token)) return sessao();
         const itens = db.escalas.filter((e) => e.data === data && db.fotos[e.id])
-          .map((e) => ({ escala_id: e.id, thumb: db.fotos[e.id].thumb, criado_em: db.fotos[e.id].criado_em }))
+          .map((e) => { const f = db.fotos[e.id]; return { escala_id: e.id, thumb: f.thumb, criado_em: f.criado_em, lat: f.lat ?? null, lng: f.lng ?? null, precisao_m: f.precisao_m ?? null, endereco: f.endereco || null }; })
           .sort((a, b) => String(b.criado_em).localeCompare(String(a.criado_em)));
         return { ok: true, itens };
       },
@@ -315,7 +359,7 @@
         const db = ler(); if (!coordOk(db, token)) return sessao();
         const ck = new Map(db.checkins.map((c) => [c.escala_id, c.criado_em]));
         const linhas = [...db.escalas].sort((a, b) => (a.data + hm(a.hora_inicio) + a.local).localeCompare(b.data + hm(b.hora_inicio) + b.local))
-          .map((e) => ({ id: e.id, data: e.data, local: e.local, inicio: hm(e.hora_inicio), fim: hm(e.hora_fim), nome: e.nome, matricula: db.mats[e.id] || null, presenca_em: ck.get(e.id) || null }));
+          .map((e) => { const f = db.fotos[e.id] || {}; return { id: e.id, data: e.data, local: e.local, inicio: hm(e.hora_inicio), fim: hm(e.hora_fim), nome: e.nome, matricula: db.mats[e.id] || null, presenca_em: ck.get(e.id) || null, lat: f.lat ?? null, lng: f.lng ?? null, precisao_m: f.precisao_m ?? null, endereco: f.endereco || null }; });
         return { ok: true, linhas };
       },
       assinar(aoMudar, aoStatus) { ouvintes.push(aoMudar); aoStatus('teste'); },
@@ -426,7 +470,7 @@
     $('#tab-geral').hidden = !ehCoord();
     const rod = ehCoord()
       ? '<span>Coordenação conectada neste aparelho</span> · <button type="button" class="btn-link" data-sair-coord>Sair</button>'
-      : '<button type="button" class="btn-link" data-coord>Acesso da coordenação</button>';
+      : '<button type="button" class="btn-link" data-coord>Área restrita da coordenação</button>';
     const el = $('#rodape');
     if (el.dataset.html !== rod) { el.innerHTML = rod; el.dataset.html = rod; }
   }
@@ -647,7 +691,7 @@
         const st = statusDe(e);
         const meu = ehMeu(e);
         let acao;
-        if (st.cod === 'presente') acao = `<span class="chip chip-presente">${esc(st.txt)}</span>`;
+        if (st.cod === 'presente') acao = `<span class="chip chip-presente">${esc(st.txt)}</span>${meu ? `<button type="button" class="btn-link pres-ver" data-ver-foto="${esc(e.id)}">Ver minha foto</button>` : ''}`;
         else if (st.podeRegistrar) acao = `<button type="button" class="btn btn-ok btn-camera" data-checkin="${esc(e.id)}" aria-label="${esc(`Tirar foto de presença: ${e.nome}, ${loc.nome}, ${e.hora_inicio} às ${e.hora_fim}`)}">${ICO_CAMERA}<span>Tirar foto</span></button>`;
         else if (st.cod === 'agendado') acao = `<span class="pres-abre">Abre às ${horaDe(faixa(e.data, e.hora_inicio, e.hora_fim)[0] - ANTEC)}</span>`;
         else acao = '<span class="chip chip-faltou">Sem registro</span>';
@@ -710,6 +754,7 @@
               <span class="tag" style="--cor:${esc(loc.cor)}">${esc(loc.nome)}</span>
               <span class="quando">Turno ${e.hora_inicio}–${e.hora_fim}</span>
               <span class="hora-reg">Registrado às ${horaDe(ck.criado_em)}</span>
+              ${t ? (() => { const st = situacaoLocal(t.lat, t.lng, t.precisao_m); return `<span class="loc-status ${!st.tem ? 'sem' : st.dentro === false ? 'fora' : 'ok'}">${esc(textoSituacao(st, true))}</span>${t.endereco ? `<span class="loc-detalhe">${esc(t.endereco)}</span>` : ''}`; })() : ''}
             </span>
           </button>`;
       }).join('');
@@ -884,7 +929,7 @@
         <label class="campo">Horário
           <select name="turno"></select>
         </label>
-        ${campoPin('PIN', 'O PIN deste turno ou o da coordenação.')}
+        ${campoPin('Seu PIN', 'A senha de 4 números que você criou ao escolher o turno.')}
         <div class="modal-acoes">
           <button type="button" class="btn btn-sec" data-voltar>Voltar</button>
           <button type="submit" class="btn btn-pri">Salvar alterações</button>
@@ -950,7 +995,7 @@
         ${resumoHtml(loc, e.data, e.hora_inicio, e.hora_fim)}
         <p class="ajuda" style="margin-top:0">O horário volta a ficar livre para outra pessoa.</p>
         <div class="erro-msg" hidden></div>
-        ${campoPin('PIN', 'O PIN deste turno ou o da coordenação.')}
+        ${campoPin('Seu PIN', 'A senha de 4 números que você criou ao escolher o turno.')}
         <div class="modal-acoes">
           <button type="button" class="btn btn-sec" data-voltar>Voltar</button>
           <button type="submit" class="btn btn-perigo">Cancelar turno</button>
@@ -991,8 +1036,8 @@
         <div class="erro-msg" hidden></div>
 
         <form class="passo" data-passo="pin" novalidate>
-          ${campoPin('Digite seu PIN (a senha de 4 números)', '')}
-          <p class="ajuda">Depois, a câmera abre para você tirar a foto na hora. Se o celular perguntar, toque em <strong>Permitir</strong>.</p>
+          ${campoPin('Seu PIN', 'A senha de 4 números que você criou ao escolher o turno.')}
+          <p class="ajuda">Depois, a câmera abre para você tirar a foto na hora. O celular pode perguntar sobre a <strong>câmera</strong> e a <strong>localização</strong>: toque em <strong>Permitir</strong> nas duas.</p>
           <div class="modal-acoes">
             <button type="button" class="btn btn-sec" data-fechar>Voltar</button>
             <button type="submit" class="btn btn-ok">${ICO_CAMERA}<span>Abrir a câmera</span></button>
@@ -1003,6 +1048,7 @@
           <div class="camera frente">
             <video playsinline muted autoplay></video>
             <div class="camera-carimbo" aria-hidden="true"></div>
+            <p class="camera-aviso" role="status" hidden></p>
             <p class="camera-espera">Abrindo a câmera…</p>
           </div>
           <div class="camera-acoes">
@@ -1011,6 +1057,7 @@
             <span class="btn-redondo vazio" aria-hidden="true"></span>
           </div>
           <p class="ajuda camera-dica">Mostre você e o brinquedo. Toque no botão verde para tirar a foto.</p>
+          <p class="nota camera-geo">A foto registra onde o celular está agora (GPS). Endereço aproximado: © OpenStreetMap.</p>
           <div class="camera-alternativa" hidden>
             <p class="ajuda">Se a câmera não abriu aqui, use a câmera do celular:</p>
             <label class="btn btn-pri">${ICO_CAMERA}<span>Abrir a câmera do celular</span><input type="file" accept="image/*" capture="user" hidden></label>
@@ -1019,10 +1066,10 @@
 
         <div class="passo" data-passo="conferir" hidden>
           <img class="foto-final" alt="${treino ? 'Foto de treino' : 'Foto que será enviada'}">
-          <p class="ajuda">${treino ? 'É assim que a foto fica no dia, com a marca d\'água no canto. Esta foto não foi enviada.' : 'Confira se aparecem você e o brinquedo.'}</p>
+          ${treino ? '<p class="treino-aviso">Esta foto <strong>não foi salva nem enviada</strong>: é só um treino. No dia do seu turno, toque em <strong>Tirar foto</strong> ao lado do seu nome, na aba No local. Essa foto, sim, vai para a coordenação.</p>' : '<p class="ajuda">Confira se aparecem você e o brinquedo. Ao tocar em <strong>Enviar foto</strong>, ela vai para a coordenação.</p>'}
           <div class="modal-acoes">
             <button type="button" class="btn btn-sec" data-outra>Tirar outra</button>
-            ${treino ? '<button type="button" class="btn btn-pri" data-fechar>Terminar treino</button>' : '<button type="button" class="btn btn-ok" data-enviar>Enviar foto</button>'}
+            ${treino ? '<button type="button" class="btn btn-pri" data-fim-treino>Terminar treino</button>' : '<button type="button" class="btn btn-ok" data-enviar>Enviar foto</button>'}
           </div>
         </div>
       </div>`, (el) => {
@@ -1035,16 +1082,58 @@
       const alternativa = el.querySelector('.camera-alternativa');
       const arquivo = alternativa.querySelector('input');
       const carimboAoVivo = el.querySelector('.camera-carimbo');
+      const avisoCam = el.querySelector('.camera-aviso');
+      const aviso = (txt) => { avisoCam.textContent = txt || ''; avisoCam.hidden = !txt; };
       const fotoFinal = el.querySelector('.foto-final');
 
       const passo = (nome) => { for (const p of el.querySelectorAll('[data-passo]')) p.hidden = p.dataset.passo !== nome; };
+      // --- localização do celular (GPS) ---
+      let pos = null, geoErro = null, geoId = null, endereco = null, enderecoReq = null;
+      const geoEspera = [];
+      const avisarGeo = () => geoEspera.splice(0).forEach((f) => f());
+      function iniciarGeo() {
+        if (geoId != null) return;
+        if (!('geolocation' in navigator)) { geoErro = 'indisponivel'; mostrarCarimbo(); return avisarGeo(); }
+        geoId = navigator.geolocation.watchPosition((p) => {
+          const novo = { lat: p.coords.latitude, lng: p.coords.longitude, prec: p.coords.accuracy, t: Date.now() };
+          if (!pos || novo.prec <= pos.prec || novo.t - pos.t > 20000) pos = novo;
+          geoErro = null;
+          if (!enderecoReq) enderecoReq = enderecoDe(pos.lat, pos.lng).then((txt) => { endereco = txt; mostrarCarimbo(); });
+          mostrarCarimbo(); avisarGeo();
+        }, (err) => {
+          if (!pos) geoErro = err && err.code === 1 ? 'negada' : 'falhou';
+          mostrarCarimbo(); avisarGeo();
+        }, { enableHighAccuracy: true, maximumAge: 30000, timeout: 20000 });
+      }
+      function pararGeo() { if (geoId != null && navigator.geolocation) navigator.geolocation.clearWatch(geoId); geoId = null; }
+      const esperar = (ms) => new Promise((res) => setTimeout(res, ms));
+      async function esperarGeo() {
+        if (!pos && !geoErro) await Promise.race([new Promise((res) => geoEspera.push(res)), esperar(8000)]);
+        if (enderecoReq && !endereco) await Promise.race([enderecoReq, esperar(2500)]);
+      }
+      const linhasLocal = () => {
+        if (pos) {
+          const st = situacaoLocal(pos.lat, pos.lng, pos.prec);
+          return [endereco || `GPS ${pos.lat.toFixed(5)}, ${pos.lng.toFixed(5)}`,
+            st.dentro == null ? `Precisão de ${Math.round(pos.prec)} m` : st.dentro ? `No local da escala · ${LOCAL_EVENTO}` : `Fora do local da escala (a ${fmtDist(st.dist)})`];
+        }
+        const escala = treino ? `Local da escala: ${LOCAL_EVENTO}` : `Escala: ${loc.nome} · ${LOCAL_EVENTO}`;
+        if (geoErro === 'negada') return ['Localização não permitida', escala];
+        if (geoErro) return ['Localização indisponível', escala];
+        return ['Buscando a localização…', escala];
+      };
       const linhas = () => {
         const t = Date.now() + offset;
-        if (treino) return [`${loc.nome} · ${LOCAL_EVENTO}`, `${ddmmaaaa(isoDeTs(t))} às ${horaDe(t)}`, S.meuNome || 'Seu nome aparece aqui', `Matrícula ${S.minhaMatricula || 'aparece aqui'}`];
-        return [`${loc.nome} · ${LOCAL_EVENTO}`, `${ddmmaaaa(isoDeTs(t))} às ${horaDe(t)}`, (info && info.nome) || e.nome, `Matrícula ${(info && info.matricula) || '—'}`];
+        const quando = `${ddmmaaaa(isoDeTs(t))} às ${horaDe(t)}`;
+        if (treino) return [...linhasLocal(), quando, S.meuNome || 'Seu nome aparece aqui', `Matrícula ${S.minhaMatricula || 'aparece aqui'}`];
+        return [...linhasLocal(), quando, (info && info.nome) || e.nome, `Matrícula ${(info && info.matricula) || '—'} · ${loc.nome}`];
       };
-      const mostrarCarimbo = () => { carimboAoVivo.innerHTML = linhas().map((l) => `<span>${esc(l)}</span>`).join(''); };
-      function desligar() { pararCamera(stream); stream = null; video.srcObject = null; clearInterval(relogio); relogio = null; }
+      const mostrarCarimbo = () => {
+        carimboAoVivo.innerHTML = linhas().map((l) => `<span>${esc(l)}</span>`).join('');
+        if (geoErro && !pos) aviso(geoErro === 'negada' ? 'Localização não permitida: a foto vai sair sem o local.' : 'Não foi possível pegar a localização: a foto vai sair sem o local.');
+        else if (avisoCam.dataset.fixo !== '1') aviso('');
+      };
+      function desligar() { pararCamera(stream); stream = null; video.srcObject = null; clearInterval(relogio); relogio = null; pararGeo(); }
       function semCamera(msg) {
         desligar();
         espera.hidden = false; espera.textContent = msg;
@@ -1057,6 +1146,7 @@
         espera.hidden = false; espera.textContent = 'Abrindo a câmera…';
         disparo.disabled = true; alternativa.hidden = true;
         cam.classList.toggle('frente', frente);
+        iniciarGeo();
         mostrarCarimbo(); relogio = setInterval(mostrarCarimbo, 10000);
         if (!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia)) return semCamera('Este navegador não abre a câmera aqui dentro.');
         try {
@@ -1070,6 +1160,7 @@
         }
       }
       function prontaParaConferir(p) {
+        if (pos) Object.assign(p, { lat: pos.lat, lng: pos.lng, precisao: Math.round(pos.prec), endereco });
         pronta = p;
         fotoFinal.src = p.foto;
         desligar();
@@ -1092,8 +1183,14 @@
         ligar();
       });
       el.querySelector('[data-virar]').addEventListener('click', () => { frente = !frente; ligar(); });
-      disparo.addEventListener('click', () => {
+      disparo.addEventListener('click', async () => {
         if (!video.videoWidth) return;
+        if ((!pos && !geoErro) || (enderecoReq && !endereco)) {
+          disparo.disabled = true; avisoCam.dataset.fixo = '1'; aviso('Buscando a localização… só um instante.');
+          await esperarGeo();
+          avisoCam.dataset.fixo = ''; aviso(''); disparo.disabled = false;
+          if (!video.videoWidth) return;
+        }
         prontaParaConferir(montarFoto(video, video.videoWidth, video.videoHeight, linhas()));
       });
       arquivo.addEventListener('change', async () => {
@@ -1104,6 +1201,8 @@
           return erroNoForm(box, 'Essa foto não foi tirada agora. Tire uma foto nova com a câmera.');
         }
         try {
+          iniciarGeo();
+          await esperarGeo();
           const { img, url } = await carregarImagem(f);
           try { prontaParaConferir(montarFoto(img, img.naturalWidth, img.naturalHeight, linhas())); } finally { URL.revokeObjectURL(url); }
         } catch (err) {
@@ -1111,7 +1210,10 @@
         }
       });
       el.querySelector('[data-outra]').addEventListener('click', () => { pronta = null; passo('camera'); ligar(); });
-      if (treino) { passo('camera'); ligar(); return desligar; }
+      if (treino) {
+        el.querySelector('[data-fim-treino]').addEventListener('click', () => { fecharModal(); toast('Treino encerrado. Nenhuma foto foi enviada.'); });
+        passo('camera'); ligar(); return desligar;
+      }
       el.querySelector('[data-enviar]').addEventListener('click', async (ev) => {
         if (!pronta) return;
         const btn = ev.currentTarget;
@@ -1121,7 +1223,7 @@
         ocupado(btn, null);
         if (!r || !r.ok) return erroNoForm(box, msgErro(r));
         fecharModal();
-        toast(`Presença registrada às ${horaDe(r.criado_em || Date.now() + offset)}. Bom trabalho!`);
+        toast(`Presença registrada às ${horaDe(r.criado_em || Date.now() + offset)}. A foto foi enviada para a coordenação. Bom trabalho!`);
         await recarregar();
       });
       return desligar;
@@ -1141,8 +1243,8 @@
         ${resumoHtml(loc, e.data, e.hora_inicio, e.hora_fim)}
         <div class="erro-msg" hidden></div>
         <form class="foto-pin" novalidate${coord ? ' hidden' : ''}>
-          <p class="ajuda" style="margin-top:0">Só a própria pessoa e a coordenação veem a foto. Digite o PIN deste turno.</p>
-          ${campoPin('PIN', '')}
+          <p class="ajuda" style="margin-top:0">Só você e a coordenação veem esta foto.</p>
+          ${campoPin('Seu PIN', 'A senha de 4 números que você criou ao escolher o turno.')}
           <div class="modal-acoes"><button type="submit" class="btn btn-pri">Ver foto</button></div>
         </form>
         <p class="nota foto-espera"${coord ? '' : ' hidden'}>Abrindo a foto…</p>
@@ -1167,7 +1269,10 @@
           return erroNoForm(box, msgErro(r));
         }
         fig.querySelector('img').src = r.foto;
-        fig.querySelector('figcaption').innerHTML = `Recebida às <strong>${horaDe(r.criado_em)}</strong> de ${ddmm(isoDeTs(r.criado_em))} (hora oficial do servidor).`;
+        const st = situacaoLocal(r.lat, r.lng, r.precisao_m);
+        fig.querySelector('figcaption').innerHTML = `Recebida às <strong>${horaDe(r.criado_em)}</strong> de ${ddmm(isoDeTs(r.criado_em))} (hora oficial do servidor).
+          <span class="loc-status ${!st.tem ? 'sem' : st.dentro === false ? 'fora' : 'ok'}">${esc(textoSituacao(st))}</span>
+          ${st.tem ? `<span class="loc-detalhe">${r.endereco ? esc(r.endereco) + ' · ' : ''}precisão de ${Math.round(+r.precisao_m || 0)} m · <a href="${linkMapa(r.lat, r.lng)}" target="_blank" rel="noopener">ver no mapa</a></span>` : ''}`;
         fig.hidden = false; form.hidden = true;
       }
       form.pin.addEventListener('input', () => { form.pin.value = form.pin.value.replace(/\D/g, '').slice(0, 12); });
@@ -1207,7 +1312,7 @@
         ocupado(btn, null);
         if (!r || !r.ok) return erroNoForm(form, msgErro(r));
         S.coord = { token: r.token, expira: Date.parse(r.expira_em) || Date.now() + 12 * 3600e3 };
-        try { localStorage.setItem(KEY_TOKEN, JSON.stringify(S.coord)); } catch (e) { /* sem armazenamento */ }
+        try { localStorage.setItem(KEY_TOKEN, JSON.stringify(S.coord)); localStorage.setItem(KEY_JA_COORD, '1'); } catch (e) { /* sem armazenamento */ }
         fecharModal();
         toast('Acesso da coordenação liberado neste aparelho.');
         trocarAba('geral');
@@ -1234,11 +1339,14 @@
       return toast(msgErro(r), true);
     }
     const cel = (v) => { const t = String(v ?? ''); return /[";\n]/.test(t) ? `"${t.replace(/"/g, '""')}"` : t; };
-    const linhas = [['Data', 'Dia', 'Brinquedo', 'Início', 'Fim', 'Nome', 'Matrícula', 'Presença']];
+    const linhas = [['Data', 'Dia', 'Brinquedo', 'Início', 'Fim', 'Nome', 'Matrícula', 'Presença', 'Local da foto', 'Situação do local', 'Distância do local da escala (m)', 'GPS', 'Mapa']];
     for (const x of r.linhas || []) {
       const fim = faixa(x.data, x.inicio, x.fim)[1];
       const pres = x.presenca_em ? `${ddmm(isoDeTs(x.presenca_em))} ${horaDe(x.presenca_em)}` : fim <= Date.now() ? 'sem registro' : 'agendado';
-      linhas.push([ddmmaaaa(x.data), SEM_LONGO[dUTC(x.data).getUTCDay()], nomeLocal(x.local), x.inicio, x.fim, x.nome, x.matricula || '', pres]);
+      const st = x.presenca_em ? situacaoLocal(x.lat, x.lng, x.precisao_m) : null;
+      linhas.push([ddmmaaaa(x.data), SEM_LONGO[dUTC(x.data).getUTCDay()], nomeLocal(x.local), x.inicio, x.fim, x.nome, x.matricula || '', pres,
+        (st && st.tem && x.endereco) || '', st ? textoSituacao(st) : '', st && st.dist != null ? Math.round(st.dist) : '',
+        st && st.tem ? `${(+x.lat).toFixed(6)}, ${(+x.lng).toFixed(6)}` : '', st && st.tem ? linkMapa(x.lat, x.lng) : '']);
     }
     const csv = '﻿' + linhas.map((l) => l.map(cel).join(';')).join('\r\n');
     const url = URL.createObjectURL(new Blob([csv], { type: 'text/csv;charset=utf-8' }));
@@ -1279,7 +1387,7 @@
       const base = Math.min(w, h);
       const fs = Math.max(12, Math.round(base * 0.04));
       const tam = linhas.map((_, i) => (i === 0 ? fs : Math.round(fs * 0.88)));
-      const peso = (i) => (i === 0 || i === 2 ? 700 : 500);
+      const peso = (i) => (i === 0 || i === linhas.length - 2 ? 700 : 500); // negrito: local (1ª linha) e nome (penúltima)
       const fonteDe = (i) => `${peso(i)} ${tam[i]}px system-ui, -apple-system, "Segoe UI", Roboto, Arial, sans-serif`;
       const passo = tam.map((t) => Math.round(t * 1.32));
       const pad = Math.round(fs * 0.7), barra = Math.max(3, Math.round(fs * 0.24)), m = Math.round(base * 0.03);
@@ -1394,8 +1502,11 @@
   const ABAS = { escala: '', presenca: '#no-local', geral: '#geral' };
   function trocarAba(aba, mexerHash = true) {
     if (!ABAS.hasOwnProperty(aba)) aba = 'escala';
-    const pediuCoordenacao = aba === 'geral' && !ehCoord();
-    if (pediuCoordenacao) aba = 'escala';
+    // Link com #geral num aparelho que nunca entrou como coordenação (ex.: link copiado
+    // da tela de um coordenador): abre a escala normal, sem pedir PIN da coordenação.
+    let jaFoiCoord = false; try { jaFoiCoord = localStorage.getItem(KEY_JA_COORD) === '1'; } catch (e) { /* */ }
+    const pediuCoordenacao = aba === 'geral' && !ehCoord() && jaFoiCoord;
+    if (aba === 'geral' && !ehCoord()) { aba = 'escala'; mexerHash = true; }
     S.aba = aba;
     for (const b of document.querySelectorAll('.abas [data-aba]')) b.setAttribute('aria-selected', String(b.dataset.aba === aba));
     for (const id of Object.keys(ABAS)) $('#aba-' + id).hidden = id !== aba;
@@ -1432,6 +1543,7 @@
     if (t.closest('[data-treino]')) return modalCheckin(null, true);
     if ((b = t.closest('[data-abrir]'))) return modalDetalhe(b.dataset.abrir);
     if ((b = t.closest('[data-foto-coord]'))) return modalVerFoto(b.dataset.fotoCoord);
+    if ((b = t.closest('[data-ver-foto]'))) return modalVerFoto(b.dataset.verFoto);
     if ((b = t.closest('[data-ir-dia]'))) return selecionarDia(b.dataset.irDia);
     if (t.closest('[data-coord]')) return modalCoordenacao();
     if (t.closest('[data-sair-coord]')) return sairCoordenacao();

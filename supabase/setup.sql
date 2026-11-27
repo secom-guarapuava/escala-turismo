@@ -80,6 +80,11 @@ create table if not exists public.checkin_fotos (
   hash       text not null unique,       -- impede mandar a mesma foto duas vezes
   criado_em  timestamptz not null default now()
 );
+-- Onde o celular estava na hora da foto (GPS). Fica só aqui, na tabela fechada.
+alter table public.checkin_fotos add column if not exists lat        double precision;
+alter table public.checkin_fotos add column if not exists lng        double precision;
+alter table public.checkin_fotos add column if not exists precisao_m real;
+alter table public.checkin_fotos add column if not exists endereco   text;
 
 -- Sessões da coordenação: entrar com o PIN da coordenação libera a Visão geral por 12 horas.
 create table if not exists public.sessoes_coordenacao (
@@ -538,10 +543,14 @@ begin
     'agora', floor(extract(epoch from now()) * 1000)::bigint);
 end $$;
 
--- Registrar presença com a foto tirada na hora (JPG em base64, já com a marca d'água).
--- A versão antiga (com caminho de arquivo no Storage) é removida.
+-- Registrar presença com a foto tirada na hora (JPG em base64, já com a marca d'água)
+-- e a localização do celular (GPS), quando a pessoa permitir.
+-- As versões antigas (Storage; sem localização) são removidas.
 drop function if exists public.registrar_checkin(uuid, text, text, text, text);
-create or replace function public.registrar_checkin(p_id uuid, p_pin text, p_foto text, p_thumb text)
+drop function if exists public.registrar_checkin(uuid, text, text, text);
+create or replace function public.registrar_checkin(p_id uuid, p_pin text, p_foto text, p_thumb text,
+                                                    p_lat double precision default null, p_lng double precision default null,
+                                                    p_precisao real default null, p_endereco text default null)
 returns jsonb language plpgsql security definer
 set search_path = public, extensions as $$
 declare
@@ -549,6 +558,8 @@ declare
   v_err   jsonb;
   v_id    uuid;
   v_hash  text;
+  v_lat   double precision := p_lat;
+  v_lng   double precision := p_lng;
 begin
   if not exists (select 1 from escalas where id = p_id) then
     return _erro('Esse turno não existe mais.');
@@ -576,8 +587,14 @@ begin
   returning id into v_id;
   if v_id is null then return _erro('A presença deste turno já foi registrada.'); end if;
 
-  insert into checkin_fotos (checkin_id, escala_id, foto, thumb, hash)
-  values (v_id, p_id, p_foto, p_thumb, v_hash);
+  if v_lat is null or v_lng is null or v_lat not between -90 and 90 or v_lng not between -180 and 180 then
+    v_lat := null; v_lng := null;
+  end if;
+
+  insert into checkin_fotos (checkin_id, escala_id, foto, thumb, hash, lat, lng, precisao_m, endereco)
+  values (v_id, p_id, p_foto, p_thumb, v_hash, v_lat, v_lng,
+          case when v_lat is null then null else greatest(0, least(coalesce(p_precisao, 0), 100000)) end,
+          case when v_lat is null then null else nullif(left(btrim(coalesce(p_endereco, '')), 120), '') end);
 
   return jsonb_build_object('ok', true, 'id', v_id, 'criado_em', now());
 end $$;
@@ -604,7 +621,8 @@ begin
   select * into v_f from checkin_fotos where escala_id = p_escala;
   if not found then return _erro('Esse turno não tem foto de presença.'); end if;
   return jsonb_build_object('ok', true, 'criado_em', v_f.criado_em,
-    'foto', case when p_miniatura then v_f.thumb else v_f.foto end);
+    'foto', case when p_miniatura then v_f.thumb else v_f.foto end,
+    'lat', v_f.lat, 'lng', v_f.lng, 'precisao_m', v_f.precisao_m, 'endereco', v_f.endereco);
 end $$;
 
 -- Coordenação: entrar com o PIN da coordenação. Devolve um acesso que vale 12 horas.
@@ -644,7 +662,8 @@ set search_path = public, extensions as $$
 begin
   if not _coordenador(p_token) then return _sessao_expirada(); end if;
   return jsonb_build_object('ok', true, 'itens', coalesce((
-    select jsonb_agg(jsonb_build_object('escala_id', f.escala_id, 'thumb', f.thumb, 'criado_em', f.criado_em)
+    select jsonb_agg(jsonb_build_object('escala_id', f.escala_id, 'thumb', f.thumb, 'criado_em', f.criado_em,
+                                        'lat', f.lat, 'lng', f.lng, 'precisao_m', f.precisao_m, 'endereco', f.endereco)
                      order by f.criado_em desc)
       from checkin_fotos f join escalas e on e.id = f.escala_id
      where e.data = p_data), '[]'::jsonb));
@@ -660,11 +679,13 @@ begin
     select jsonb_agg(jsonb_build_object(
              'id', e.id, 'data', e.data, 'local', e.local,
              'inicio', to_char(e.hora_inicio, 'HH24:MI'), 'fim', to_char(e.hora_fim, 'HH24:MI'),
-             'nome', e.nome, 'matricula', p.matricula, 'presenca_em', c.criado_em)
+             'nome', e.nome, 'matricula', p.matricula, 'presenca_em', c.criado_em,
+             'lat', f.lat, 'lng', f.lng, 'precisao_m', f.precisao_m, 'endereco', f.endereco)
            order by e.data, e.hora_inicio, e.local, e.criado_em)
       from escalas e
       left join escala_pins p on p.escala_id = e.id
-      left join checkins c on c.escala_id = e.id), '[]'::jsonb));
+      left join checkins c on c.escala_id = e.id
+      left join checkin_fotos f on f.escala_id = e.id), '[]'::jsonb));
 end $$;
 
 -- Definir/trocar o PIN da coordenação (só pelo SQL Editor)
@@ -721,7 +742,7 @@ revoke all on function public.reservar_turno(date, text, time, time, text, text,
 revoke all on function public.editar_turno(uuid, text, date, text, time, time, text, int)    from public;
 revoke all on function public.cancelar_turno(uuid, text)                                     from public;
 revoke all on function public.conferir_checkin(uuid, text)                                   from public;
-revoke all on function public.registrar_checkin(uuid, text, text, text)                      from public;
+revoke all on function public.registrar_checkin(uuid, text, text, text, double precision, double precision, real, text) from public;
 revoke all on function public.foto_presenca(uuid, text, text, boolean)                        from public;
 revoke all on function public.entrar_coordenacao(text)                                         from public;
 revoke all on function public.sair_coordenacao(text)                                           from public;
@@ -732,7 +753,7 @@ grant execute on function public.reservar_turno(date, text, time, time, text, te
 grant execute on function public.editar_turno(uuid, text, date, text, time, time, text, int) to anon, authenticated;
 grant execute on function public.cancelar_turno(uuid, text)                                  to anon, authenticated;
 grant execute on function public.conferir_checkin(uuid, text)                                to anon, authenticated;
-grant execute on function public.registrar_checkin(uuid, text, text, text)                   to anon, authenticated;
+grant execute on function public.registrar_checkin(uuid, text, text, text, double precision, double precision, real, text) to anon, authenticated;
 grant execute on function public.foto_presenca(uuid, text, text, boolean)                     to anon, authenticated;
 grant execute on function public.entrar_coordenacao(text)                                      to anon, authenticated;
 grant execute on function public.sair_coordenacao(text)                                        to anon, authenticated;

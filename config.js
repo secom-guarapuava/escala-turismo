@@ -57,8 +57,14 @@ window.ESCALA_CONFIG = {
      Se mudar aqui, mude também v_max_dias no supabase/setup.sql. */
   maxDiasPorMatricula: 2,
 
-  /* Onde ficam os brinquedos (aparece na marca d'água da foto de presença) */
+  /* Onde ficam os brinquedos. Na foto de presença, o site compara a localização
+     do celular (GPS) com este ponto e escreve na marca d'água se a pessoa está
+     no local da escala ou a quantos metros dele.
+     Para ajustar o ponto: no Google Maps, segure o dedo sobre o lugar exato dos
+     brinquedos e copie os dois números (latitude, longitude). */
   localDoEvento: "Praça 9 de Dezembro",
+  coordenadasDoEvento: { lat: -25.39306, lng: -51.46500 },
+  raioDoEventoMetros: 150,
 
   /* Fuso de Guarapuava */
   fusoHorario: "-03:00",

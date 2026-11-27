@@ -4,7 +4,7 @@ Site para a equipe escolher dia e horário de trabalho, ver o que está livre e 
 
 - **Escala** (todos): dias em faixa no topo (com quantas vagas faltam), turnos de cada brinquedo, botão *Escolher* nos horários livres.
 - **No local** (todos): turnos de hoje com o botão **Tirar foto**. A câmera abre dentro do site e a foto sai com marca d'água (local, data e hora, nome e matrícula). Link direto: `.../#no-local`.
-- **Visão geral** (só coordenação): tabela do período inteiro, fotos de presença do dia, busca, planilha com matrícula e impressão. Abre pelo link *Acesso da coordenação*, no fim da página, ou por `.../#geral`.
+- **Visão geral** (só coordenação): tabela do período inteiro, fotos de presença do dia, busca, planilha com matrícula e impressão. Abre pelo link *Área restrita da coordenação*, no fim da página. O endereço `.../#geral` só pede o PIN em aparelho que já entrou como coordenação; em qualquer outro, abre a escala normal.
 
 Hospedagem: **GitHub Pages** (site) + **Supabase** (banco, fotos e tempo real), os dois no plano gratuito.
 
@@ -47,6 +47,7 @@ Edite o `config.js`:
 | `maxDiasPorMatricula` | em quantos dias diferentes cada matrícula pode ter turno (se mudar, mude também `v_max_dias` no `setup.sql` e rode o SQL de novo) |
 | `locais` | nome, cor, vagas por horário e, se quiser, turnos próprios de cada brinquedo |
 | `trocaAntecedenciaHoras` | até quantas horas antes do turno a pessoa pode trocar ou cancelar (se mudar, mude também `_prazo_troca` no `setup.sql` e rode o SQL de novo) |
+| `localDoEvento`, `coordenadasDoEvento`, `raioDoEventoMetros` | nome e ponto no mapa de onde ficam os brinquedos; a foto compara o GPS do celular com esse ponto (para ajustar, segure o dedo no lugar exato no Google Maps e copie latitude e longitude) |
 | `checkinAntecedenciaMin` | quanto tempo antes do turno o "Estou no local" libera (se mudar, mude também `v_antecedencia` no `setup.sql` e rode o SQL de novo) |
 
 > Não troque o `id` de um local depois que a escala começar: é ele que fica salvo no banco.
@@ -67,7 +68,7 @@ A chave publishable fica visível no `config.js`, e isso é esperado: ela só pe
 1. Abre o site, escolhe o dia e toca em **Escolher** num horário livre.
 2. Digita o nome, o **número de matrícula** e cria um **PIN de 4 números** (o mesmo em todos os seus turnos). Cada pessoa tem um PIN diferente: se outra pessoa já usa aqueles números, o site pede outros. Cada matrícula pode escolher turnos em até **2 dias**; dois turnos no mesmo dia contam como um dia só.
 3. Para trocar ou cancelar: toca no próprio nome → **Editar** ou **Cancelar turno** → PIN. Só até **24 horas antes** do turno; depois disso, só a coordenação.
-4. No dia, a partir de 1 hora antes do turno até o fim dele, abre a aba **No local** e toca em **Tirar foto** ao lado do próprio nome. Digita o PIN, permite a câmera, tira a foto e toca em **Enviar foto**. A foto sai com marca d'água no canto (local, data e hora, nome e matrícula), e o horário oficial é o do servidor. Não dá para escolher foto da galeria, e a mesma foto não pode ser enviada duas vezes. Antes do dia, dá para treinar em **No local → Testar a câmera agora** (não envia nada).
+4. No dia, a partir de 1 hora antes do turno até o fim dele, abre a aba **No local** e toca em **Tirar foto** ao lado do próprio nome. Digita o PIN, permite a câmera, tira a foto e toca em **Enviar foto**. A foto vai direto para a coordenação (aba Visão geral → Fotos de presença, no dia do turno) e a pessoa pode conferir em **Ver minha foto**. Ela sai com marca d'água no canto: onde o celular está de verdade (GPS), se está no local da escala ou a quantos metros dele, data e hora, nome e matrícula. O horário oficial é o do servidor. Não dá para escolher foto da galeria, e a mesma foto não pode ser enviada duas vezes. Antes do dia, dá para treinar em **No local → Testar a câmera agora** (não envia nada).
 
 ### Regras automáticas
 
@@ -79,7 +80,7 @@ A chave publishable fica visível no `config.js`, e isso é esperado: ela só pe
 
 ### Coordenação
 
-No fim da página, **Acesso da coordenação** pede o PIN da coordenação e libera a aba **Visão geral** naquele aparelho por 12 horas: tabela do período, fotos de presença de cada dia (toque para ampliar), **Baixar planilha** (com matrícula e horário da presença) e **Imprimir**. Para sair antes, toque em *Sair* no fim da página. Dez PINs da coordenação errados em 15 minutos bloqueiam esse PIN por 15 minutos.
+No fim da página, **Área restrita da coordenação** pede o PIN da coordenação e libera a aba **Visão geral** naquele aparelho por 12 horas: tabela do período, fotos de presença de cada dia (toque para ampliar), **Baixar planilha** (com matrícula e horário da presença) e **Imprimir**. Para sair antes, toque em *Sair* no fim da página. Dez PINs da coordenação errados em 15 minutos bloqueiam esse PIN por 15 minutos.
 
 O PIN da coordenação também funciona em qualquer campo de PIN: edita e cancela qualquer turno a qualquer momento, e registra presença fora do horário (ex.: celular da pessoa sem bateria).
 
@@ -88,7 +89,8 @@ Para apagar uma foto: Supabase → **SQL Editor** → `delete from public.checki
 ## Bom saber
 
 - **Plano grátis do Supabase**: 500 MB de banco (cada foto usa cerca de 0,3 MB, então cabem mais de mil) e 5 GB de tráfego por mês. O projeto **pausa depois de 1 semana sem nenhum acesso**. Se acontecer, entre no painel do Supabase e clique em *Resume project*.
-- **Quem tem o link vê os nomes na escala.** Fotos, matrículas e a planilha ficam só com a coordenação.
+- **Quem tem o link vê os nomes na escala.** Fotos, matrículas, localização das fotos e a planilha ficam só com a coordenação.
+- **Localização**: o celular pede permissão de localização junto com a câmera. Sem permissão, a foto sai com "Localização não permitida" e a coordenação vê "Sem localização". O endereço aproximado vem do OpenStreetMap (© colaboradores do OpenStreetMap); o site manda para lá só as coordenadas, sem nome nem matrícula.
 - O nome digitado fica guardado no aparelho para destacar "Seus próximos turnos". O link *não é você?* limpa.
 
 ## Arquivos
