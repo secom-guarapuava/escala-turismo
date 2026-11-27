@@ -1,4 +1,4 @@
-# Escala do Turismo — Carrossel e Chapéu Mexicano
+# Escala do Turismo — Carrossel Aviões e Chapéu Mexicano
 
 Site para a equipe escolher dia e horário de trabalho, ver o que está livre e quem está em cada turno, e registrar presença com foto ("Estou no local"). Tudo atualiza em tempo real para quem estiver com o site aberto.
 

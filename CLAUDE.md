@@ -1,4 +1,4 @@
-# Escala do Turismo — Carrossel e Chapéu Mexicano
+# Escala do Turismo — Carrossel Aviões e Chapéu Mexicano
 
 Site para a equipe do Turismo de Guarapuava escolher dia e horário de trabalho nos brinquedos (Carrossel e Chapéu Mexicano), ver quem está em cada turno, editar/cancelar com PIN e registrar presença com foto ("Estou no local"). Tudo em tempo real. Interface e mensagens sempre em português do Brasil.
 
@@ -66,5 +66,5 @@ Fonte do sistema, modo claro, topo azul-escuro `#12324A`, ação azul `#1D4ED8`,
 
 ## Estado (27/11/2026)
 
-- Período 01/12 a 23/12/2026, turnos 14h–18h e 18h–22h, 1 vaga por brinquedo. Em 01/12 só há o turno 18h–22h (`turnosPorDia` no `config.js`).
+- Período 01/12 a 23/12/2026, turnos 14h–18h e 18h–22h, 2 vagas por brinquedo em cada turno (8 pessoas por dia; 4 em 01/12). Em 01/12 só há o turno 18h–22h (`turnosPorDia` no `config.js`).
 - Matrícula obrigatória e limite de 2 dias por matrícula: `setup.sql` atualizado; precisa ser aplicado no SQL Editor antes de publicar o site novo.

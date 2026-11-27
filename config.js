@@ -5,7 +5,7 @@ window.ESCALA_CONFIG = {
 
   /* Textos do topo */
   titulo: "Escala do Turismo",
-  subtitulo: "Carrossel e Chapéu Mexicano · Guarapuava",
+  subtitulo: "Carrossel Aviões e Chapéu Mexicano · Guarapuava",
 
   /* Supabase (Project Settings > API).
      Enquanto estiver vazio, o site abre em MODO TESTE: os dados ficam só
@@ -41,8 +41,8 @@ window.ESCALA_CONFIG = {
      - vagas: quantas pessoas por horário nesse local
      - turnos: opcional; se colocar, substitui os horários padrão só nesse local */
   locais: [
-    { id: "carrossel",       nome: "Carrossel",       cor: "#C2410C", vagas: 1, icone: "carrossel" },
-    { id: "chapeu-mexicano", nome: "Chapéu Mexicano", cor: "#0F766E", vagas: 1, icone: "chapeu" },
+    { id: "carrossel",       nome: "Carrossel Aviões", cor: "#C2410C", vagas: 2, icone: "carrossel" },
+    { id: "chapeu-mexicano", nome: "Chapéu Mexicano",  cor: "#0F766E", vagas: 2, icone: "chapeu" },
   ],
 
   /* "Estou no local" libera quantos minutos antes do turno começar.
