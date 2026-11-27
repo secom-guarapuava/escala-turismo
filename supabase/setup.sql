@@ -303,6 +303,22 @@ begin
                    v_max_dias));
 end $$;
 
+-- Prazo mínimo para a PESSOA trocar ou cancelar o turno: até X horas antes do início.
+-- Dentro do prazo, só a coordenação troca ou cancela.
+-- Mesmo valor de "trocaAntecedenciaHoras" no config.js
+create or replace function public._prazo_troca()
+returns interval language sql immutable as $$
+  select interval '24 hours'
+$$;
+
+create or replace function public._msg_prazo(p_acao text)
+returns jsonb language sql immutable as $$
+  select public._erro(format('%s só até %s horas antes do turno. Para %s agora, fale com a coordenação.',
+    case when p_acao = 'cancelar' then 'Cancelamento' else 'Troca' end,
+    (extract(epoch from public._prazo_troca()) / 3600)::int,
+    p_acao))
+$$;
+
 -- Pode registrar presença agora? Devolve null (pode) ou o erro.
 create or replace function public._checa_checkin(p_id uuid, p_papel text)
 returns jsonb language plpgsql stable as $$
@@ -438,8 +454,8 @@ begin
 
   if v_mudou then
     if v_papel <> 'admin' then
-      if lower(_faixa(v_atual.data, v_atual.hora_inicio, v_atual.hora_fim)) <= _agora_local() then
-        return _erro('Esse turno já começou. Para trocar agora, fale com a coordenação.');
+      if lower(_faixa(v_atual.data, v_atual.hora_inicio, v_atual.hora_fim)) - _prazo_troca() <= _agora_local() then
+        return _msg_prazo('trocar');
       end if;
       if upper(_faixa(p_data, p_inicio, p_fim)) <= _agora_local() then
         return _erro('O novo horário já terminou.');
@@ -492,8 +508,8 @@ begin
     if exists (select 1 from checkins where escala_id = p_id) then
       return _erro('Este turno já tem presença registrada. Só a coordenação pode cancelar.');
     end if;
-    if lower(_faixa(v_atual.data, v_atual.hora_inicio, v_atual.hora_fim)) <= _agora_local() then
-      return _erro('Esse turno já começou. Para cancelar agora, fale com a coordenação.');
+    if lower(_faixa(v_atual.data, v_atual.hora_inicio, v_atual.hora_fim)) - _prazo_troca() <= _agora_local() then
+      return _msg_prazo('cancelar');
     end if;
   end if;
 
@@ -680,6 +696,8 @@ alter function public._tem_vaga(date, text, time, time, int, uuid) set search_pa
 alter function public._conflito(text, text, date, time, time, uuid) set search_path = public;
 alter function public._checa_checkin(uuid, text)                   set search_path = public;
 alter function public._sessao_expirada()                           set search_path = public;
+alter function public._prazo_troca()                               set search_path = public;
+alter function public._msg_prazo(text)                             set search_path = public;
 
 revoke all on function public._faixa(date, time, time)                         from public, anon, authenticated;
 revoke all on function public._agora_local()                                   from public, anon, authenticated;
@@ -695,6 +713,8 @@ revoke all on function public._checa_checkin(uuid, text)                       f
 revoke all on function public._coordenador(text)                               from public, anon, authenticated;
 revoke all on function public._chave_pin(text)                                 from public, anon, authenticated;
 revoke all on function public._sessao_expirada()                               from public, anon, authenticated;
+revoke all on function public._prazo_troca()                                   from public, anon, authenticated;
+revoke all on function public._msg_prazo(text)                                 from public, anon, authenticated;
 revoke all on function public.definir_pin_admin(text)                          from public, anon, authenticated;
 
 revoke all on function public.reservar_turno(date, text, time, time, text, text, text, int)  from public;

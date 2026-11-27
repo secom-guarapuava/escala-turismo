@@ -13,6 +13,9 @@
   const KEY_NOME = 'escala-turismo:meu-nome';
   const KEY_MAT = 'escala-turismo:minha-matricula';
   const MAX_DIAS = Math.max(1, +C.maxDiasPorMatricula || 2);
+  const PRAZO_H = Math.max(0, +(C.trocaAntecedenciaHoras ?? 24));
+  const PRAZO_TROCA = PRAZO_H * 3600e3;
+  const msgPrazo = (acao) => `${acao === 'cancelar' ? 'Cancelamento' : 'Troca'} só até ${PRAZO_H} horas antes do turno. Para ${acao} agora, fale com a coordenação.`;
   const KEY_TOKEN = 'escala-turismo:coordenacao';
   const LOCAL_EVENTO = C.localDoEvento || C.cidade || 'Guarapuava';
 
@@ -238,7 +241,7 @@
         const v = validaSlot(p); if (v) return v;
         const mudou = p.data !== e.data || p.local !== e.local || p.inicio !== hm(e.hora_inicio) || p.fim !== hm(e.hora_fim);
         if (mudou) {
-          if (pp !== 'admin' && faixa(e.data, e.hora_inicio, e.hora_fim)[0] <= Date.now()) return err('Esse turno já começou. Para trocar agora, fale com a coordenação.');
+          if (pp !== 'admin' && faixa(e.data, e.hora_inicio, e.hora_fim)[0] - PRAZO_TROCA <= Date.now()) return err(msgPrazo('trocar'));
           if (pp !== 'admin' && faixa(p.data, p.inicio, p.fim)[1] <= Date.now()) return err('O novo horário já terminou.');
           if (ocupadas(db, p.data, p.local, p.inicio, p.fim, id) >= (p.vagas || 1)) return err('Esse horário já está preenchido. Escolha outro.');
           if (pp !== 'admin') { const lim = limiteDias(db, db.mats[id], p.data, id); if (lim) return lim; }
@@ -254,7 +257,7 @@
         const pp = papel(db, id, pin); if (!pp) return err('PIN incorreto.');
         if (pp !== 'admin') {
           if (db.checkins.some((c) => c.escala_id === id)) return err('Este turno já tem presença registrada. Só a coordenação pode cancelar.');
-          if (faixa(e.data, e.hora_inicio, e.hora_fim)[0] <= Date.now()) return err('Esse turno já começou. Para cancelar agora, fale com a coordenação.');
+          if (faixa(e.data, e.hora_inicio, e.hora_fim)[0] - PRAZO_TROCA <= Date.now()) return err(msgPrazo('cancelar'));
         }
         db.escalas = db.escalas.filter((x) => x.id !== id);
         db.checkins = db.checkins.filter((c) => c.escala_id !== id);
@@ -396,7 +399,7 @@
     if (agora <= b) return { cod: 'aguardando', txt: agora < a ? 'Registro aberto' : 'Aguardando registro', podeRegistrar: true };
     return { cod: 'faltou', txt: 'Sem registro' };
   }
-  const comecou = (e) => faixa(e.data, e.hora_inicio, e.hora_fim)[0] <= Date.now();
+  const noPrazoFinal = (e) => faixa(e.data, e.hora_inicio, e.hora_fim)[0] - PRAZO_TROCA <= Date.now(); // menos de X horas para começar
   const terminou = (iso, ini, fim) => faixa(iso, ini, fim)[1] <= Date.now();
   const ehMeu = (e) => S.meuNome && normaliza(e.nome) === normaliza(S.meuNome);
 
@@ -618,6 +621,8 @@
         <div>
           <h2>Registrar presença</h2>
           <p>Quando chegar no brinquedo, toque em <strong>Tirar foto</strong> ao lado do seu nome. A foto é tirada na hora, com seu nome, matrícula, local, data e hora. Só a coordenação vê.</p>
+          <button type="button" class="btn btn-sec btn-sm pres-treino" data-treino>${ICO_CAMERA}<span>Testar a câmera agora</span></button>
+          <p class="nota">O teste não envia nada. Bom para treinar antes do seu dia.</p>
         </div>
       </div>`;
     if (!S.carregado) { box.innerHTML = intro + '<p class="vazio-msg">Carregando…</p>'; return; }
@@ -789,7 +794,8 @@
         <label class="campo campo-pin">Crie um PIN de 4 números
           <input name="pin" type="text" inputmode="numeric" pattern="[0-9]{4}" autocomplete="off" required placeholder="0000">
         </label>
-        <p class="ajuda">Guarde esse PIN: ele é pedido para editar, cancelar e registrar presença. Use o mesmo em todos os seus turnos. Cada pessoa tem um PIN diferente: se alguém já usa esses números, o site pede outros.</p>
+        <p class="ajuda">Guarde esse PIN: ele é pedido para trocar, cancelar e registrar presença. Use o mesmo em todos os seus turnos. Cada pessoa tem um PIN diferente: se alguém já usa esses números, o site pede outros.</p>
+        <p class="ajuda"><strong>Trocar ou cancelar: só até ${PRAZO_H} horas antes do turno.</strong> Depois disso, fale com a coordenação.</p>
         <div class="modal-acoes">
           <button type="button" class="btn btn-sec" data-fechar>Voltar</button>
           <button type="submit" class="btn btn-pri">Confirmar horário</button>
@@ -826,7 +832,7 @@
     const loc = localPorId(e.local);
     const st = statusDe(e);
     const ck = S.ckPorEscala.get(id);
-    const travado = ck || comecou(e);
+    const travado = ck || noPrazoFinal(e);
     abrirModal(`<div class="detalhe">
       <h2 id="modal-titulo">${esc(e.nome)}</h2>
       ${resumoHtml(loc, e.data, e.hora_inicio, e.hora_fim)}
@@ -839,7 +845,7 @@
           <button type="button" class="btn btn-sec" data-ir="editar">Editar</button>
           <button type="button" class="btn btn-perigo" data-ir="cancelar">Cancelar turno</button>
         </div>
-        ${travado ? '<p class="nota">Turno já iniciado ou com presença registrada: troca e cancelamento só com o PIN da coordenação.</p>' : ''}
+        ${travado ? `<p class="nota">${ck ? 'Presença já registrada' : `Faltam menos de ${PRAZO_H} horas para este turno`}: troca e cancelamento só com a coordenação.</p>` : `<p class="nota">Dá para trocar ou cancelar até ${PRAZO_H} horas antes do turno.</p>`}
         <button type="button" class="btn btn-sec" data-fechar>Fechar</button>
       </div></div>`, (el) => {
       el.querySelector('.detalhe').addEventListener('click', (ev) => {
@@ -969,17 +975,19 @@
     }, id);
   }
 
-  /* ---------- registrar presença: PIN → câmera ao vivo → conferir → enviar ---------- */
-  function modalCheckin(id) {
-    const e = S.porId.get(id);
-    if (!e) return toast('Esse turno não existe mais.', true);
-    const loc = localPorId(e.local);
+  /* ---------- registrar presença: PIN → câmera ao vivo → conferir → enviar ----------
+     treino = true: abre direto a câmera, mostra como a foto fica e não envia nada. */
+  function modalCheckin(id, treino = false) {
+    const e = treino ? null : S.porId.get(id);
+    if (!treino && !e) return toast('Esse turno não existe mais.', true);
+    const loc = treino ? { nome: 'Treino', cor: '#475569' } : localPorId(e.local);
     let pin = '', info = null, offset = 0, stream = null, frente = true, pronta = null, relogio = null;
     abrirModal(`
-      <div class="checkin">
-        <h2 id="modal-titulo">Registrar presença</h2>
-        ${resumoHtml(loc, e.data, e.hora_inicio, e.hora_fim)}
-        <p class="checkin-nome">${esc(e.nome)}</p>
+      <div class="checkin${treino ? ' treino' : ''}">
+        <h2 id="modal-titulo">${treino ? 'Testar a câmera' : 'Registrar presença'}</h2>
+        ${treino
+          ? '<p class="treino-aviso">Treino: nada é enviado. Serve para testar a câmera e ver como a foto fica no dia.</p>'
+          : `${resumoHtml(loc, e.data, e.hora_inicio, e.hora_fim)}<p class="checkin-nome">${esc(e.nome)}</p>`}
         <div class="erro-msg" hidden></div>
 
         <form class="passo" data-passo="pin" novalidate>
@@ -1010,11 +1018,11 @@
         </div>
 
         <div class="passo" data-passo="conferir" hidden>
-          <img class="foto-final" alt="Foto que será enviada">
-          <p class="ajuda">Confira se aparecem você e o brinquedo.</p>
+          <img class="foto-final" alt="${treino ? 'Foto de treino' : 'Foto que será enviada'}">
+          <p class="ajuda">${treino ? 'É assim que a foto fica no dia, com a marca d\'água no canto. Esta foto não foi enviada.' : 'Confira se aparecem você e o brinquedo.'}</p>
           <div class="modal-acoes">
             <button type="button" class="btn btn-sec" data-outra>Tirar outra</button>
-            <button type="button" class="btn btn-ok" data-enviar>Enviar foto</button>
+            ${treino ? '<button type="button" class="btn btn-pri" data-fechar>Terminar treino</button>' : '<button type="button" class="btn btn-ok" data-enviar>Enviar foto</button>'}
           </div>
         </div>
       </div>`, (el) => {
@@ -1032,6 +1040,7 @@
       const passo = (nome) => { for (const p of el.querySelectorAll('[data-passo]')) p.hidden = p.dataset.passo !== nome; };
       const linhas = () => {
         const t = Date.now() + offset;
+        if (treino) return [`${loc.nome} · ${LOCAL_EVENTO}`, `${ddmmaaaa(isoDeTs(t))} às ${horaDe(t)}`, S.meuNome || 'Seu nome aparece aqui', `Matrícula ${S.minhaMatricula || 'aparece aqui'}`];
         return [`${loc.nome} · ${LOCAL_EVENTO}`, `${ddmmaaaa(isoDeTs(t))} às ${horaDe(t)}`, (info && info.nome) || e.nome, `Matrícula ${(info && info.matricula) || '—'}`];
       };
       const mostrarCarimbo = () => { carimboAoVivo.innerHTML = linhas().map((l) => `<span>${esc(l)}</span>`).join(''); };
@@ -1102,6 +1111,7 @@
         }
       });
       el.querySelector('[data-outra]').addEventListener('click', () => { pronta = null; passo('camera'); ligar(); });
+      if (treino) { passo('camera'); ligar(); return desligar; }
       el.querySelector('[data-enviar]').addEventListener('click', async (ev) => {
         if (!pronta) return;
         const btn = ev.currentTarget;
@@ -1419,6 +1429,7 @@
     if ((b = t.closest('[data-rolar]'))) return $('#dias').scrollBy({ left: +b.dataset.rolar * 300, behavior: 'smooth' });
     if ((b = t.closest('[data-reservar]'))) return modalReservar(b.dataset.reservar);
     if ((b = t.closest('[data-checkin]'))) return modalCheckin(b.dataset.checkin);
+    if (t.closest('[data-treino]')) return modalCheckin(null, true);
     if ((b = t.closest('[data-abrir]'))) return modalDetalhe(b.dataset.abrir);
     if ((b = t.closest('[data-foto-coord]'))) return modalVerFoto(b.dataset.fotoCoord);
     if ((b = t.closest('[data-ir-dia]'))) return selecionarDia(b.dataset.irDia);

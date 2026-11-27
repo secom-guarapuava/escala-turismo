@@ -39,6 +39,7 @@ Sem build, sem dependências: HTML/CSS/JS puros + `@supabase/supabase-js@2` via 
 - Qualquer mudança no banco: editar `supabase/setup.sql` (que precisa continuar podendo rodar de novo sem apagar dados) e aplicar no SQL Editor. Manter o arquivo igual ao que está aplicado.
 - `checkinAntecedenciaMin` no `config.js` tem que bater com `v_antecedencia` em `_checa_checkin` no `setup.sql` (hoje: 60 min).
 - `maxDiasPorMatricula` no `config.js` tem que bater com `v_max_dias` em `_limite_dias` no `setup.sql` (hoje: 2).
+- `trocaAntecedenciaHoras` no `config.js` tem que bater com `_prazo_troca()` no `setup.sql` (hoje: 24 h).
 - A matrícula fica só em `escala_pins.matricula` (tabela fechada). Nunca mova para `escalas`, que é pública.
 - Não mudar o `id` de um local em `config.js` depois que houver turnos salvos: é o que fica gravado no banco.
 - Horários são do fuso `America/Sao_Paulo`; o "agora" que vale é o do servidor (`_agora_local()`).
@@ -54,7 +55,8 @@ Sem build, sem dependências: HTML/CSS/JS puros + `@supabase/supabase-js@2` via 
 - Turnos podem passar da meia-noite (fim menor que início).
 - Registro de presença (aba No local ou botão "Estou no local") abre 60 min antes e vai até o fim do turno; um registro por turno. Ordem: PIN → câmera ao vivo do site (`getUserMedia`, sem galeria) → conferir → enviar. Se a câmera não abrir, usa a câmera do celular (`capture`) e recusa arquivo com mais de 3 min.
 - Marca d'água no canto inferior esquerdo da foto: brinquedo e cidade, data e hora (do servidor), nome e matrícula. A mesma foto não pode ser enviada duas vezes (hash).
-- Depois que o turno começa ou depois do registro de presença, só o PIN da coordenação troca ou cancela.
+- A pessoa troca (dia, horário, brinquedo) ou cancela só até 24 h antes do início do turno; depois disso, ou se já houver presença registrada, só a coordenação. Corrigir só o nome continua liberado.
+- Aba No local tem "Testar a câmera agora": abre a câmera e a marca d'água sem enviar nada (treino, também serve para o celular já pedir a permissão da câmera).
 
 ## Testar
 

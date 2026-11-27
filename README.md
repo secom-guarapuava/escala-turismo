@@ -46,6 +46,7 @@ Edite o `config.js`:
 | `turnosPorDia` | dias com horário diferente do padrão (ex.: só `18:00`–`22:00` em 01/12) |
 | `maxDiasPorMatricula` | em quantos dias diferentes cada matrícula pode ter turno (se mudar, mude também `v_max_dias` no `setup.sql` e rode o SQL de novo) |
 | `locais` | nome, cor, vagas por horário e, se quiser, turnos próprios de cada brinquedo |
+| `trocaAntecedenciaHoras` | até quantas horas antes do turno a pessoa pode trocar ou cancelar (se mudar, mude também `_prazo_troca` no `setup.sql` e rode o SQL de novo) |
 | `checkinAntecedenciaMin` | quanto tempo antes do turno o "Estou no local" libera (se mudar, mude também `v_antecedencia` no `setup.sql` e rode o SQL de novo) |
 
 > Não troque o `id` de um local depois que a escala começar: é ele que fica salvo no banco.
@@ -65,8 +66,8 @@ A chave publishable fica visível no `config.js`, e isso é esperado: ela só pe
 
 1. Abre o site, escolhe o dia e toca em **Escolher** num horário livre.
 2. Digita o nome, o **número de matrícula** e cria um **PIN de 4 números** (o mesmo em todos os seus turnos). Cada pessoa tem um PIN diferente: se outra pessoa já usa aqueles números, o site pede outros. Cada matrícula pode escolher turnos em até **2 dias**; dois turnos no mesmo dia contam como um dia só.
-3. Para trocar ou cancelar: toca no próprio nome → **Editar** ou **Cancelar turno** → PIN.
-4. No dia, a partir de 1 hora antes do turno até o fim dele, abre a aba **No local** e toca em **Tirar foto** ao lado do próprio nome. Digita o PIN, permite a câmera, tira a foto e toca em **Enviar foto**. A foto sai com marca d'água no canto (local, data e hora, nome e matrícula), e o horário oficial é o do servidor. Não dá para escolher foto da galeria, e a mesma foto não pode ser enviada duas vezes.
+3. Para trocar ou cancelar: toca no próprio nome → **Editar** ou **Cancelar turno** → PIN. Só até **24 horas antes** do turno; depois disso, só a coordenação.
+4. No dia, a partir de 1 hora antes do turno até o fim dele, abre a aba **No local** e toca em **Tirar foto** ao lado do próprio nome. Digita o PIN, permite a câmera, tira a foto e toca em **Enviar foto**. A foto sai com marca d'água no canto (local, data e hora, nome e matrícula), e o horário oficial é o do servidor. Não dá para escolher foto da galeria, e a mesma foto não pode ser enviada duas vezes. Antes do dia, dá para treinar em **No local → Testar a câmera agora** (não envia nada).
 
 ### Regras automáticas
 
@@ -74,7 +75,7 @@ A chave publishable fica visível no `config.js`, e isso é esperado: ela só pe
 - A mesma pessoa não pode estar em dois lugares no mesmo horário.
 - 5 PINs errados seguidos bloqueiam aquele turno por 10 minutos.
 - A foto de presença só aparece para a própria pessoa (com o PIN) e para a coordenação.
-- Depois que o turno começa, ou depois do registro de presença, só a **coordenação** troca ou cancela.
+- Faltando menos de 24 horas para o turno, ou depois do registro de presença, só a **coordenação** troca ou cancela.
 
 ### Coordenação
 

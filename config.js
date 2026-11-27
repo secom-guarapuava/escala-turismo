@@ -49,6 +49,10 @@ window.ESCALA_CONFIG = {
      Se mudar aqui, mude também v_antecedencia no supabase/setup.sql. */
   checkinAntecedenciaMin: 60,
 
+  /* Até quantas horas antes do turno a pessoa ainda pode trocar ou cancelar.
+     Depois disso, só a coordenação. Se mudar aqui, mude também _prazo_troca no supabase/setup.sql. */
+  trocaAntecedenciaHoras: 24,
+
   /* Quantos dias diferentes cada matrícula pode escolher.
      Se mudar aqui, mude também v_max_dias no supabase/setup.sql. */
   maxDiasPorMatricula: 2,
