@@ -254,6 +254,8 @@ img { max-width: 100%; display: block; }
 .cel-pessoa.st-faltou::before { background: #EF4444; }
 .cel-livre { background: none; border: 0; padding: .1rem 0; color: var(--acao); font-weight: 600; }
 .cel-livre:disabled { color: #94A3B8; font-weight: 400; }
+.tabela td.fechado { background: #F1F5F9; }
+.cel-fechado { color: #CBD5E1; }
 .tabela.filtrando td .cel-pessoa:not(.achado), .tabela.filtrando td .cel-livre { opacity: .3; }
 .cel-pessoa.achado { background: #FEF3C7; border-radius: 6px; padding: .1rem .3rem; }
 

@@ -43,6 +43,8 @@ Edite o `config.js`:
 | `periodo` | primeiro e último dia da escala |
 | `diasDaSemana` / `diasFechados` | dias que funcionam e datas sem expediente |
 | `turnos` | horários padrão (pode passar da meia-noite, ex.: `22:00`–`02:00`) |
+| `turnosPorDia` | dias com horário diferente do padrão (ex.: só `18:00`–`22:00` em 01/12) |
+| `maxDiasPorMatricula` | em quantos dias diferentes cada matrícula pode ter turno (se mudar, mude também `v_max_dias` no `setup.sql` e rode o SQL de novo) |
 | `locais` | nome, cor, vagas por horário e, se quiser, turnos próprios de cada brinquedo |
 | `checkinAntecedenciaMin` | quanto tempo antes do turno o "Estou no local" libera (se mudar, mude também `v_antecedencia` no `setup.sql` e rode o SQL de novo) |
 
@@ -62,7 +64,7 @@ A chave publishable fica visível no `config.js`, e isso é esperado: ela só pe
 ## Como a equipe usa
 
 1. Abre o site, escolhe o dia e toca em **Escolher** num horário livre.
-2. Digita o nome e cria um **PIN de 4 números** (pode ser o mesmo em todos os turnos).
+2. Digita o nome, o **número de matrícula** e cria um **PIN de 4 números** (pode ser o mesmo em todos os turnos). Cada matrícula pode escolher turnos em até **2 dias**; dois turnos no mesmo dia contam como um dia só.
 3. Para trocar ou cancelar: toca no próprio nome → **Editar** ou **Cancelar turno** → PIN.
 4. No dia, a partir de 1 hora antes do turno até o fim dele, aparece o botão **Estou no local**: tira a foto, digita o PIN e registra. A foto sai com nome, local, data e hora carimbados, e o horário oficial é o do servidor.
 

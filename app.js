@@ -11,6 +11,8 @@
   const TZ_MIN = (() => { const m = /^([+-])(\d{2}):(\d{2})$/.exec(TZ); return m ? (m[1] === '-' ? -1 : 1) * (+m[2] * 60 + +m[3]) : -180; })();
   const ANTEC = (C.checkinAntecedenciaMin ?? 60) * 60000;
   const KEY_NOME = 'escala-turismo:meu-nome';
+  const KEY_MAT = 'escala-turismo:minha-matricula';
+  const MAX_DIAS = Math.max(1, +C.maxDiasPorMatricula || 2);
 
   /* ---------------- utilidades ---------------- */
   const $ = (s, el = document) => el.querySelector(s);
@@ -19,6 +21,7 @@
   const pad = (n) => String(n).padStart(2, '0');
   const normaliza = (s) => String(s || '').normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase().trim().replace(/\s+/g, ' ');
   const limpaNome = (s) => String(s || '').trim().replace(/\s+/g, ' ');
+  const limpaMatricula = (s) => String(s || '').replace(/[^0-9A-Za-z]/g, '').toUpperCase();
 
   const SEM = ['dom', 'seg', 'ter', 'qua', 'qui', 'sex', 'sáb'];
   const SEM_LONGO = ['domingo', 'segunda-feira', 'terça-feira', 'quarta-feira', 'quinta-feira', 'sexta-feira', 'sábado'];
@@ -59,7 +62,12 @@
 
   /* ---------------- locais e turnos ---------------- */
   const LOCAIS = (C.locais || []).map((l) => ({ vagas: 1, cor: '#475569', ...l, vagas: Math.max(1, Math.min(10, +l.vagas || 1)) }));
-  const turnosDe = (loc) => (loc.turnos && loc.turnos.length ? loc.turnos : C.turnos || []).map((t) => ({ inicio: hm(t.inicio), fim: hm(t.fim) }));
+  // Horários de um local; se o dia tiver horário próprio em turnosPorDia, vale o do dia.
+  const turnosDe = (loc, iso) => {
+    const doDia = iso && C.turnosPorDia && C.turnosPorDia[iso];
+    const base = doDia && doDia.length ? doDia : loc.turnos && loc.turnos.length ? loc.turnos : C.turnos || [];
+    return base.map((t) => ({ inicio: hm(t.inicio), fim: hm(t.fim) }));
+  };
   const chave = (d, l, i, f) => `${d}|${l}|${hm(i)}|${hm(f)}`;
   function localPorId(id) {
     return LOCAIS.find((l) => l.id === id) || { id, nome: id, cor: '#64748B', vagas: 0, turnos: [], desconhecido: true };
@@ -120,7 +128,7 @@
           checkins: c.data.map((x) => ({ ...x, foto_url: pub(x.foto_path), thumb_url: pub(x.thumb_path) })),
         };
       },
-      reservar: (p) => rpc('reservar_turno', { p_data: p.data, p_local: p.local, p_inicio: p.inicio, p_fim: p.fim, p_nome: p.nome, p_pin: p.pin, p_vagas: p.vagas }),
+      reservar: (p) => rpc('reservar_turno', { p_data: p.data, p_local: p.local, p_inicio: p.inicio, p_fim: p.fim, p_nome: p.nome, p_matricula: p.matricula, p_pin: p.pin, p_vagas: p.vagas }),
       editar: (id, pin, p) => rpc('editar_turno', { p_id: id, p_pin: pin, p_data: p.data, p_local: p.local, p_inicio: p.inicio, p_fim: p.fim, p_nome: p.nome, p_vagas: p.vagas }),
       cancelar: (id, pin) => rpc('cancelar_turno', { p_id: id, p_pin: pin }),
       conferirCheckin: (id, pin) => rpc('conferir_checkin', { p_id: id, p_pin: pin }),
@@ -152,8 +160,8 @@
   function apiLocal() {
     const K = 'escala-turismo:teste:v1';
     const ADMIN = '00000000';
-    const vazio = () => ({ escalas: [], pins: {}, checkins: [] });
-    const ler = () => { try { return JSON.parse(localStorage.getItem(K)) || vazio(); } catch (e) { return vazio(); } };
+    const vazio = () => ({ escalas: [], pins: {}, mats: {}, checkins: [] });
+    const ler = () => { let db; try { db = JSON.parse(localStorage.getItem(K)); } catch (e) { db = null; } db = db || vazio(); db.mats = db.mats || {}; return db; };
     const gravar = (db) => { try { localStorage.setItem(K, JSON.stringify(db)); return true; } catch (e) { return false; } };
     const err = (m) => ({ ok: false, erro: m });
     const papel = (db, id, pin) => (pin === ADMIN ? 'admin' : pin && db.pins[id] === pin ? 'dono' : null);
@@ -163,10 +171,18 @@
     const avisar = () => ouvintes.forEach((f) => f());
     window.addEventListener('storage', (e) => { if (e.key === K) avisar(); });
 
-    function conflito(db, nome, d, i, f, ignorar) {
+    function conflito(db, nome, mat, d, i, f, ignorar) {
       const fx = faixa(d, i, f);
-      const e = db.escalas.find((x) => x.id !== ignorar && x.nome.toLowerCase() === nome.toLowerCase() && sobrepoe(faixa(x.data, x.hora_inicio, x.hora_fim), fx));
+      const e = db.escalas.find((x) => x.id !== ignorar
+        && (x.nome.toLowerCase() === nome.toLowerCase() || (mat && db.mats[x.id] === mat))
+        && sobrepoe(faixa(x.data, x.hora_inicio, x.hora_fim), fx));
       return e ? { ok: false, codigo: 'conflito', erro: `${e.nome} já está escalado(a) nesse horário.`, nome: e.nome, local: e.local, data: e.data, inicio: hm(e.hora_inicio), fim: hm(e.hora_fim) } : null;
+    }
+    function limiteDias(db, mat, d, ignorar) {
+      if (!mat) return null;
+      const dias = [...new Set(db.escalas.filter((x) => x.id !== ignorar && db.mats[x.id] === mat).map((x) => x.data))].sort();
+      if (dias.includes(d) || dias.length < MAX_DIAS) return null;
+      return { ok: false, codigo: 'limite_dias', erro: `Essa matrícula já tem turnos em ${dias.length} dias (${dias.map(ddmm).join(', ')}). O limite é de ${MAX_DIAS} dias por pessoa. Para escolher outro dia, cancele ou troque um dos seus turnos.` };
     }
     const ocupadas = (db, d, l, i, f, ign) => db.escalas.filter((x) => x.id !== ign && x.data === d && x.local === l && hm(x.hora_inicio) === i && hm(x.hora_fim) === f).length;
     function validaSlot(p) {
@@ -195,14 +211,18 @@
       async reservar(p) {
         const db = ler();
         const v = validaSlot(p); if (v) return v;
+        const mat = limpaMatricula(p.matricula);
+        if (mat.length < 3 || mat.length > 20) return err('Digite o número da sua matrícula.');
         if (!/^\d{4}$/.test(p.pin || '')) return err('O PIN precisa ter exatamente 4 números.');
         if (faixa(p.data, p.inicio, p.fim)[1] <= Date.now()) return err('Esse horário já terminou.');
         if (ocupadas(db, p.data, p.local, p.inicio, p.fim) >= (p.vagas || 1)) return err('Esse horário acabou de ser preenchido por outra pessoa. Escolha outro.');
+        const lim = limiteDias(db, mat, p.data); if (lim) return lim;
         const nome = limpaNome(p.nome);
-        const c = conflito(db, nome, p.data, p.inicio, p.fim); if (c) return c;
+        const c = conflito(db, nome, mat, p.data, p.inicio, p.fim); if (c) return c;
         const id = novoId(); const agora = new Date().toISOString();
         db.escalas.push({ id, data: p.data, local: p.local, hora_inicio: p.inicio, hora_fim: p.fim, nome, criado_em: agora, atualizado_em: agora });
         db.pins[id] = p.pin;
+        db.mats[id] = mat;
         return salvar(db) || { ok: true, id };
       },
       async editar(id, pin, p) {
@@ -216,9 +236,10 @@
           if (pp !== 'admin' && faixa(e.data, e.hora_inicio, e.hora_fim)[0] <= Date.now()) return err('Esse turno já começou. Para trocar agora, fale com a coordenação.');
           if (pp !== 'admin' && faixa(p.data, p.inicio, p.fim)[1] <= Date.now()) return err('O novo horário já terminou.');
           if (ocupadas(db, p.data, p.local, p.inicio, p.fim, id) >= (p.vagas || 1)) return err('Esse horário já está preenchido. Escolha outro.');
+          if (pp !== 'admin') { const lim = limiteDias(db, db.mats[id], p.data, id); if (lim) return lim; }
         }
         const nome = limpaNome(p.nome);
-        const c = conflito(db, nome, p.data, p.inicio, p.fim, id); if (c) return c;
+        const c = conflito(db, nome, db.mats[id], p.data, p.inicio, p.fim, id); if (c) return c;
         Object.assign(e, { data: p.data, local: p.local, hora_inicio: p.inicio, hora_fim: p.fim, nome, atualizado_em: new Date().toISOString() });
         return salvar(db) || { ok: true, id, papel: pp };
       },
@@ -233,6 +254,7 @@
         db.escalas = db.escalas.filter((x) => x.id !== id);
         db.checkins = db.checkins.filter((c) => c.escala_id !== id);
         delete db.pins[id];
+        delete db.mats[id];
         return salvar(db) || { ok: true };
       },
       async conferirCheckin(id, pin) {
@@ -266,6 +288,7 @@
     dias: diasDoPeriodo(), dia: null, aba: 'escala',
     busca: '', filtroMural: 'todos',
     meuNome: (() => { try { return localStorage.getItem(KEY_NOME) || ''; } catch (e) { return ''; } })(),
+    minhaMatricula: (() => { try { return localStorage.getItem(KEY_MAT) || ''; } catch (e) { return ''; } })(),
     carregado: false, modalId: null,
   };
 
@@ -289,7 +312,7 @@
   }
 
   function slotsDe(iso, loc) {
-    const lista = (loc.desconhecido ? [] : turnosDe(loc)).map((t) => ({
+    const lista = (loc.desconhecido ? [] : turnosDe(loc, iso)).map((t) => ({
       data: iso, local: loc.id, inicio: t.inicio, fim: t.fim, vagas: loc.vagas,
       ocupantes: S.porSlot.get(chave(iso, loc.id, t.inicio, t.fim)) || [], extra: false,
     }));
@@ -477,8 +500,10 @@
     const linhas = S.dias.map((iso) => {
       const tds = cols.map(({ loc, t }) => {
         const ocup = S.porSlot.get(chave(iso, loc.id, t.inicio, t.fim)) || [];
-        vagas += loc.vagas;
-        preench += Math.min(loc.vagas, ocup.length);
+        const abre = turnosDe(loc, iso).some((x) => x.inicio === t.inicio && x.fim === t.fim);
+        if (!abre && !ocup.length) return '<td class="fechado"><span class="cel-fechado" title="Sem turno nesse horário">—</span></td>';
+        vagas += abre ? loc.vagas : 0;
+        preench += abre ? Math.min(loc.vagas, ocup.length) : 0;
         const pessoas = ocup.map((e) => {
           const st = statusDe(e);
           if (st.cod === 'presente') presencas++;
@@ -487,7 +512,7 @@
           return `<button type="button" class="cel-pessoa st-${st.cod}${achou ? ' achado' : ''}" data-abrir="${esc(e.id)}" title="${esc(st.txt)}">${esc(e.nome)}</button>`;
         });
         const passou = terminou(iso, t.inicio, t.fim);
-        for (let i = ocup.length; i < loc.vagas; i++) {
+        for (let i = ocup.length; abre && i < loc.vagas; i++) {
           pessoas.push(`<button type="button" class="cel-livre" data-reservar="${esc(chave(iso, loc.id, t.inicio, t.fim))}" ${passou ? 'disabled' : ''}>${passou ? '—' : 'livre'}</button>`);
         }
         return `<td>${pessoas.join('')}</td>`;
@@ -594,9 +619,13 @@
     if (texto) { btn.disabled = true; btn.innerHTML = `<span class="gira" aria-hidden="true"></span>${esc(texto)}`; }
     else { btn.disabled = false; btn.innerHTML = btn.dataset.txt; }
   }
-  function lembrarNome(nome) {
+  function lembrarNome(nome, matricula) {
     S.meuNome = limpaNome(nome);
     try { localStorage.setItem(KEY_NOME, S.meuNome); } catch (e) { /* sem armazenamento */ }
+    if (matricula) {
+      S.minhaMatricula = limpaMatricula(matricula);
+      try { localStorage.setItem(KEY_MAT, S.minhaMatricula); } catch (e) { /* sem armazenamento */ }
+    }
   }
 
   /* ---------- escolher horário ---------- */
@@ -610,6 +639,10 @@
         <div class="erro-msg" hidden></div>
         <label class="campo">Seu nome
           <input name="nome" autocomplete="name" required minlength="3" maxlength="80" placeholder="Nome e sobrenome" value="${esc(S.meuNome)}">
+        </label>
+        <label class="campo">Número de matrícula
+          <input name="matricula" autocomplete="off" required maxlength="24" placeholder="Sua matrícula na Prefeitura" value="${esc(S.minhaMatricula)}">
+          <small>Cada matrícula pode escolher turnos em até ${MAX_DIAS} dia${MAX_DIAS > 1 ? 's' : ''} da escala.</small>
         </label>
         <label class="campo campo-pin">Crie um PIN de 4 números
           <input name="pin" type="text" inputmode="numeric" pattern="[0-9]{4}" autocomplete="off" required placeholder="0000">
@@ -626,15 +659,17 @@
         ev.preventDefault();
         const nome = limpaNome(form.nome.value);
         const pin = form.pin.value.trim();
+        const matricula = limpaMatricula(form.matricula.value);
         if (nome.length < 3) return erroNoForm(form, 'Digite seu nome (pelo menos 3 letras).');
+        if (matricula.length < 3 || matricula.length > 20) return erroNoForm(form, 'Digite o número da sua matrícula.');
         if (!/^\d{4}$/.test(pin)) return erroNoForm(form, 'O PIN precisa ter exatamente 4 números.');
         erroNoForm(form, '');
         const btn = form.querySelector('[type=submit]');
         ocupado(btn, 'Salvando…');
-        const r = await api.reservar({ data, local, inicio: ini, fim, nome, pin, vagas: loc.vagas });
+        const r = await api.reservar({ data, local, inicio: ini, fim, nome, matricula, pin, vagas: loc.vagas });
         ocupado(btn, null);
         if (!r || !r.ok) { erroNoForm(form, msgErro(r)); await recarregar(); return; }
-        lembrarNome(nome);
+        lembrarNome(nome, matricula);
         fecharModal();
         toast(`Pronto! ${loc.nome}, ${dataCurta(data)}, ${ini}–${fim} é seu.`);
         await recarregar();
@@ -714,7 +749,7 @@
       function preencherTurnos() {
         const d = form.data.value, l = form.local.value;
         const loc = localPorId(l);
-        const opts = loc.desconhecido ? [] : turnosDe(loc);
+        const opts = loc.desconhecido ? [] : turnosDe(loc, d);
         if (d === e.data && l === e.local && !opts.some((t) => t.inicio === e.hora_inicio && t.fim === e.hora_fim)) {
           opts.push({ inicio: e.hora_inicio, fim: e.hora_fim });
         }
@@ -1064,7 +1099,7 @@
     if ((b = t.closest('[data-ir-dia]'))) return selecionarDia(b.dataset.irDia);
     if ((b = t.closest('[data-filtro]'))) { S.filtroMural = b.dataset.filtro; return renderMural(); }
     if (t.closest('[data-compartilhar]')) return compartilharDia();
-    if (t.closest('[data-esquecer]')) { S.meuNome = ''; try { localStorage.removeItem(KEY_NOME); } catch (e) { /* */ } return renderEscala(); }
+    if (t.closest('[data-esquecer]')) { S.meuNome = ''; S.minhaMatricula = ''; try { localStorage.removeItem(KEY_MAT); } catch (e) { /* */ } try { localStorage.removeItem(KEY_NOME); } catch (e) { /* */ } return renderEscala(); }
     if (t.closest('[data-limpar-teste]')) {
       if (api.limpar && window.confirm('Apagar todos os dados do modo teste neste navegador?')) { api.limpar(); recarregar(); }
     }

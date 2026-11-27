@@ -14,7 +14,7 @@ window.ESCALA_CONFIG = {
   supabaseKey: "sb_publishable_TP02xk6cXnWu7spL8BLIuQ_3qLDAIt4",   // chave publishable (pública por natureza; nunca use a secret)
 
   /* Período da escala (AAAA-MM-DD) */
-  periodo: { inicio: "2026-11-20", fim: "2026-12-31" },
+  periodo: { inicio: "2026-12-01", fim: "2026-12-23" },
 
   /* Dias da semana que funcionam: 0 = domingo, 1 = segunda ... 6 = sábado */
   diasDaSemana: [0, 1, 2, 3, 4, 5, 6],
@@ -26,10 +26,15 @@ window.ESCALA_CONFIG = {
 
   /* Horários padrão (valem para todos os locais) */
   turnos: [
-    { inicio: "14:00", fim: "17:00" },
-    { inicio: "17:00", fim: "20:00" },
-    { inicio: "20:00", fim: "23:00" },
+    { inicio: "14:00", fim: "18:00" },
+    { inicio: "18:00", fim: "22:00" },
   ],
+
+  /* Dias com horário diferente do padrão (vale para todos os locais).
+     Use os mesmos horários de "turnos" para o dia aparecer na Visão geral. */
+  turnosPorDia: {
+    "2026-12-01": [{ inicio: "18:00", fim: "22:00" }],
+  },
 
   /* Locais / brinquedos.
      - id: nunca mude depois que a escala começar (é o que fica salvo no banco)
@@ -43,6 +48,10 @@ window.ESCALA_CONFIG = {
   /* "Estou no local" libera quantos minutos antes do turno começar.
      Se mudar aqui, mude também v_antecedencia no supabase/setup.sql. */
   checkinAntecedenciaMin: 60,
+
+  /* Quantos dias diferentes cada matrícula pode escolher.
+     Se mudar aqui, mude também v_max_dias no supabase/setup.sql. */
+  maxDiasPorMatricula: 2,
 
   /* Fuso de Guarapuava */
   fusoHorario: "-03:00",

@@ -38,6 +38,11 @@ create table if not exists public.escala_pins (
   pin_hash  text not null
 );
 
+-- Matrícula de quem escolheu o turno. Fica aqui (tabela fechada) para não
+-- aparecer no site, que é público.
+alter table public.escala_pins add column if not exists matricula text;
+create index if not exists escala_pins_matricula_idx on public.escala_pins (matricula);
+
 -- Controle de tentativas erradas de PIN (5 erros = 10 min bloqueado).
 create table if not exists public.pin_tentativas (
   escala_id     uuid primary key references public.escalas(id) on delete cascade,
@@ -115,6 +120,12 @@ returns text language sql immutable as $$
   select btrim(regexp_replace(coalesce(p_nome, ''), '\s+', ' ', 'g'))
 $$;
 
+-- Matrícula só com letras e números, em maiúsculas (ignora pontos, traços e espaços).
+create or replace function public._limpa_matricula(p_mat text)
+returns text language sql immutable as $$
+  select upper(regexp_replace(coalesce(p_mat, ''), '[^0-9A-Za-z]', '', 'g'))
+$$;
+
 -- Confere o PIN. Devolve 'admin', 'dono', 'bloqueado' ou null (errado).
 create or replace function public._verificar(p_escala uuid, p_pin text)
 returns text language plpgsql
@@ -165,8 +176,9 @@ returns boolean language sql stable as $$
     and id is distinct from p_ignorar
 $$;
 
--- A mesma pessoa já está em outro lugar no mesmo horário?
-create or replace function public._conflito(p_nome text, p_data date, p_ini time, p_fim time,
+-- A mesma pessoa (mesmo nome ou mesma matrícula) já está em outro lugar no mesmo horário?
+drop function if exists public._conflito(text, date, time, time, uuid);
+create or replace function public._conflito(p_nome text, p_matricula text, p_data date, p_ini time, p_fim time,
                                             p_ignorar uuid)
 returns jsonb language sql stable as $$
   select jsonb_build_object(
@@ -176,12 +188,36 @@ returns jsonb language sql stable as $$
            'nome', e.nome, 'local', e.local, 'data', e.data,
            'inicio', to_char(e.hora_inicio, 'HH24:MI'), 'fim', to_char(e.hora_fim, 'HH24:MI'))
   from public.escalas e
-  where lower(e.nome) = lower(p_nome)
+  left join public.escala_pins p on p.escala_id = e.id
+  where (lower(e.nome) = lower(p_nome) or (p_matricula is not null and p.matricula = p_matricula))
     and e.id is distinct from p_ignorar
     and e.data between p_data - 1 and p_data + 1
     and public._faixa(e.data, e.hora_inicio, e.hora_fim) && public._faixa(p_data, p_ini, p_fim)
   limit 1
 $$;
+
+-- A matrícula já escolheu o máximo de dias? Devolve null (pode) ou o erro.
+-- Outro turno num dia que a pessoa já tem não conta como dia novo.
+create or replace function public._limite_dias(p_matricula text, p_data date, p_ignorar uuid)
+returns jsonb language plpgsql stable as $$
+declare
+  -- Mesmo valor de "maxDiasPorMatricula" no config.js
+  v_max_dias int := 2;
+  v_dias date[];
+begin
+  if p_matricula is null then return null; end if;
+  select array_agg(distinct e.data order by e.data) into v_dias
+    from public.escalas e join public.escala_pins p on p.escala_id = e.id
+   where p.matricula = p_matricula and e.id is distinct from p_ignorar;
+  if v_dias is null or p_data = any(v_dias) or cardinality(v_dias) < v_max_dias then
+    return null;
+  end if;
+  return jsonb_build_object('ok', false, 'codigo', 'limite_dias',
+    'erro', format('Essa matrícula já tem turnos em %s dias (%s). O limite é de %s dias por pessoa. Para escolher outro dia, cancele ou troque um dos seus turnos.',
+                   cardinality(v_dias),
+                   (select string_agg(to_char(d, 'DD/MM'), ', ') from unnest(v_dias) d),
+                   v_max_dias));
+end $$;
 
 -- Pode registrar presença agora? Devolve null (pode) ou o erro.
 create or replace function public._checa_checkin(p_id uuid, p_papel text)
@@ -218,18 +254,24 @@ end $$;
 -- ---------------------------------------------------------------------
 
 -- Escolher um horário livre
+-- (a versão antiga, sem matrícula, é removida para ninguém conseguir pular a regra)
+drop function if exists public.reservar_turno(date, text, time, time, text, text, int);
 create or replace function public.reservar_turno(
   p_data date, p_local text, p_inicio time, p_fim time,
-  p_nome text, p_pin text, p_vagas int default 1)
+  p_nome text, p_matricula text, p_pin text, p_vagas int default 1)
 returns jsonb language plpgsql security definer
 set search_path = public, extensions as $$
 declare
   v_nome text := _limpa_nome(p_nome);
+  v_mat  text := _limpa_matricula(p_matricula);
   v_conf jsonb;
   v_id uuid;
 begin
   if char_length(v_nome) < 3 or char_length(v_nome) > 80 then
     return _erro('Digite seu nome (pelo menos 3 letras).');
+  end if;
+  if char_length(v_mat) < 3 or char_length(v_mat) > 20 then
+    return _erro('Digite o número da sua matrícula.');
   end if;
   if coalesce(p_pin, '') !~ '^[0-9]{4}$' then
     return _erro('O PIN precisa ter exatamente 4 números.');
@@ -242,20 +284,26 @@ begin
     return _erro('Esse horário já terminou.');
   end if;
 
+  -- trava por matrícula (limite de dias) e depois por horário (vagas)
+  perform pg_advisory_xact_lock(hashtext('matricula|' || v_mat));
   perform pg_advisory_xact_lock(hashtext(concat_ws('|', p_data, p_local, p_inicio, p_fim)));
 
   if not _tem_vaga(p_data, p_local, p_inicio, p_fim, p_vagas, null) then
     return _erro('Esse horário acabou de ser preenchido por outra pessoa. Escolha outro.');
   end if;
 
-  v_conf := _conflito(v_nome, p_data, p_inicio, p_fim, null);
+  v_conf := _limite_dias(v_mat, p_data, null);
+  if v_conf is not null then return v_conf; end if;
+
+  v_conf := _conflito(v_nome, v_mat, p_data, p_inicio, p_fim, null);
   if v_conf is not null then return v_conf; end if;
 
   insert into escalas (data, local, hora_inicio, hora_fim, nome)
   values (p_data, btrim(p_local), p_inicio, p_fim, v_nome)
   returning id into v_id;
 
-  insert into escala_pins (escala_id, pin_hash) values (v_id, crypt(p_pin, gen_salt('bf')));
+  insert into escala_pins (escala_id, pin_hash, matricula)
+  values (v_id, crypt(p_pin, gen_salt('bf')), v_mat);
 
   return jsonb_build_object('ok', true, 'id', v_id);
 end $$;
@@ -272,6 +320,7 @@ declare
   v_papel text;
   v_conf  jsonb;
   v_mudou boolean;
+  v_mat   text;
 begin
   select * into v_atual from escalas where id = p_id;
   if not found then return _erro('Esse turno não existe mais (pode ter sido cancelado).'); end if;
@@ -302,13 +351,25 @@ begin
         return _erro('O novo horário já terminou.');
       end if;
     end if;
+    select matricula into v_mat from escala_pins where escala_id = p_id;
+    if v_mat is not null then
+      perform pg_advisory_xact_lock(hashtext('matricula|' || v_mat));
+    end if;
     perform pg_advisory_xact_lock(hashtext(concat_ws('|', p_data, btrim(p_local), p_inicio, p_fim)));
     if not _tem_vaga(p_data, btrim(p_local), p_inicio, p_fim, p_vagas, p_id) then
       return _erro('Esse horário já está preenchido. Escolha outro.');
     end if;
+    -- a coordenação pode passar do limite de dias
+    if v_papel <> 'admin' then
+      v_conf := _limite_dias(v_mat, p_data, p_id);
+      if v_conf is not null then return v_conf; end if;
+    end if;
   end if;
 
-  v_conf := _conflito(v_nome, p_data, p_inicio, p_fim, p_id);
+  if v_mat is null then
+    select matricula into v_mat from escala_pins where escala_id = p_id;
+  end if;
+  v_conf := _conflito(v_nome, v_mat, p_data, p_inicio, p_fim, p_id);
   if v_conf is not null then return v_conf; end if;
 
   update escalas
@@ -418,29 +479,33 @@ alter function public._faixa(date, time, time)                     set search_pa
 alter function public._agora_local()                               set search_path = public;
 alter function public._erro(text)                                  set search_path = public;
 alter function public._limpa_nome(text)                            set search_path = public;
+alter function public._limpa_matricula(text)                       set search_path = public;
+alter function public._limite_dias(text, date, uuid)               set search_path = public;
 alter function public._msg_pin(text)                               set search_path = public;
 alter function public._tem_vaga(date, text, time, time, int, uuid) set search_path = public;
-alter function public._conflito(text, date, time, time, uuid)      set search_path = public;
+alter function public._conflito(text, text, date, time, time, uuid) set search_path = public;
 alter function public._checa_checkin(uuid, text)                   set search_path = public;
 
 revoke all on function public._faixa(date, time, time)                         from public, anon, authenticated;
 revoke all on function public._agora_local()                                   from public, anon, authenticated;
 revoke all on function public._erro(text)                                      from public, anon, authenticated;
 revoke all on function public._limpa_nome(text)                                from public, anon, authenticated;
+revoke all on function public._limpa_matricula(text)                           from public, anon, authenticated;
+revoke all on function public._limite_dias(text, date, uuid)                   from public, anon, authenticated;
 revoke all on function public._verificar(uuid, text)                           from public, anon, authenticated;
 revoke all on function public._msg_pin(text)                                   from public, anon, authenticated;
 revoke all on function public._tem_vaga(date, text, time, time, int, uuid)     from public, anon, authenticated;
-revoke all on function public._conflito(text, date, time, time, uuid)          from public, anon, authenticated;
+revoke all on function public._conflito(text, text, date, time, time, uuid)    from public, anon, authenticated;
 revoke all on function public._checa_checkin(uuid, text)                       from public, anon, authenticated;
 revoke all on function public.definir_pin_admin(text)                          from public, anon, authenticated;
 
-revoke all on function public.reservar_turno(date, text, time, time, text, text, int)        from public;
+revoke all on function public.reservar_turno(date, text, time, time, text, text, text, int)  from public;
 revoke all on function public.editar_turno(uuid, text, date, text, time, time, text, int)    from public;
 revoke all on function public.cancelar_turno(uuid, text)                                     from public;
 revoke all on function public.conferir_checkin(uuid, text)                                   from public;
 revoke all on function public.registrar_checkin(uuid, text, text, text, text)                from public;
 
-grant execute on function public.reservar_turno(date, text, time, time, text, text, int)     to anon, authenticated;
+grant execute on function public.reservar_turno(date, text, time, time, text, text, text, int) to anon, authenticated;
 grant execute on function public.editar_turno(uuid, text, date, text, time, time, text, int) to anon, authenticated;
 grant execute on function public.cancelar_turno(uuid, text)                                  to anon, authenticated;
 grant execute on function public.conferir_checkin(uuid, text)                                to anon, authenticated;
