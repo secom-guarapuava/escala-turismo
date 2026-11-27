@@ -1,5 +1,5 @@
 /* =====================================================================
-   Escala do Turismo — app.js
+   Escala Brinquedos Praça 9 de Dezembro · app.js
    Site estático (GitHub Pages) + Supabase (banco, fotos e tempo real).
    Sem Supabase configurado, roda em MODO TESTE salvando no navegador.
    ===================================================================== */
@@ -13,6 +13,8 @@
   const KEY_NOME = 'escala-turismo:meu-nome';
   const KEY_MAT = 'escala-turismo:minha-matricula';
   const MAX_DIAS = Math.max(1, +C.maxDiasPorMatricula || 2);
+  const KEY_TOKEN = 'escala-turismo:coordenacao';
+  const LOCAL_EVENTO = C.localDoEvento || C.cidade || 'Guarapuava';
 
   /* ---------------- utilidades ---------------- */
   const $ = (s, el = document) => el.querySelector(s);
@@ -81,6 +83,7 @@
   };
   const iconeDe = (loc) => ICONES[loc.icone] || ICONES.padrao;
   const ICO_CAMERA = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 8h3l2-3h6l2 3h3a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V9a1 1 0 0 1 1-1z"/><circle cx="12" cy="13" r="3.5"/></svg>';
+  const ICO_VIRAR = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 11a8 8 0 0 0-14.3-4.9L4 8"/><path d="M4 4v4h4"/><path d="M4 13a8 8 0 0 0 14.3 4.9L20 16"/><path d="M20 20v-4h-4"/></svg>';
 
   /* =====================================================================
      BACK-END 1: Supabase (online, tempo real)
@@ -89,13 +92,11 @@
     const sb = window.supabase.createClient(C.supabaseUrl, C.supabaseKey, {
       auth: { persistSession: false, autoRefreshToken: false },
     });
-    const bucket = sb.storage.from('checkins');
-    const pub = (p) => bucket.getPublicUrl(p).data.publicUrl;
 
     function traduz(error) {
       const m = (error && error.message) || String(error || '');
       if ((error && (error.code === 'PGRST202' || error.code === 'PGRST205' || error.code === '42P01')) || /could not find the (function|table)/i.test(m)) {
-        return 'O banco ainda não foi configurado. Rode o arquivo supabase/setup.sql no SQL Editor do Supabase.';
+        return 'O banco ainda não foi atualizado. Rode o arquivo supabase/setup.sql no SQL Editor do Supabase.';
       }
       if (/failed to fetch|networkerror|load failed|network request failed/i.test(m)) return 'Sem conexão. Verifique a internet e tente de novo.';
       if (/invalid api key|no api key|jwt/i.test(m)) return 'Chave do Supabase inválida. Confira supabaseKey no config.js.';
@@ -113,38 +114,28 @@
 
     return {
       modo: 'online',
-      fotoMax: 1280,
+      fotoMax: 1024,
       async carregar() {
         const [e, c] = await Promise.all([
           sb.from('escalas').select('id,data,local,hora_inicio,hora_fim,nome,criado_em,atualizado_em')
             .gte('data', C.periodo.inicio).lte('data', C.periodo.fim).order('data').range(0, 4999),
-          sb.from('checkins').select('id,escala_id,foto_path,thumb_path,observacao,criado_em')
+          sb.from('checkins').select('id,escala_id,criado_em')
             .order('criado_em', { ascending: false }).range(0, 4999),
         ]);
         if (e.error) throw new Error(traduz(e.error));
         if (c.error) throw new Error(traduz(c.error));
-        return {
-          escalas: e.data,
-          checkins: c.data.map((x) => ({ ...x, foto_url: pub(x.foto_path), thumb_url: pub(x.thumb_path) })),
-        };
+        return { escalas: e.data, checkins: c.data };
       },
       reservar: (p) => rpc('reservar_turno', { p_data: p.data, p_local: p.local, p_inicio: p.inicio, p_fim: p.fim, p_nome: p.nome, p_matricula: p.matricula, p_pin: p.pin, p_vagas: p.vagas }),
       editar: (id, pin, p) => rpc('editar_turno', { p_id: id, p_pin: pin, p_data: p.data, p_local: p.local, p_inicio: p.inicio, p_fim: p.fim, p_nome: p.nome, p_vagas: p.vagas }),
       cancelar: (id, pin) => rpc('cancelar_turno', { p_id: id, p_pin: pin }),
       conferirCheckin: (id, pin) => rpc('conferir_checkin', { p_id: id, p_pin: pin }),
-      async checkin(id, pin, f) {
-        const base = `${id}/${Date.now()}`;
-        const opts = { contentType: 'image/jpeg', cacheControl: '31536000', upsert: false };
-        try {
-          const a = await bucket.upload(`${base}.jpg`, f.foto, opts);
-          if (a.error) return { ok: false, erro: 'Não foi possível enviar a foto: ' + a.error.message };
-          const b = await bucket.upload(`${base}-mini.jpg`, f.thumb, opts);
-          if (b.error) return { ok: false, erro: 'Não foi possível enviar a foto: ' + b.error.message };
-        } catch (e) {
-          return { ok: false, erro: traduz(e) };
-        }
-        return rpc('registrar_checkin', { p_id: id, p_pin: pin, p_foto: `${base}.jpg`, p_thumb: `${base}-mini.jpg`, p_obs: f.obs || null });
-      },
+      checkin: (id, pin, f) => rpc('registrar_checkin', { p_id: id, p_pin: pin, p_foto: f.foto, p_thumb: f.thumb }),
+      fotoPresenca: (id, cred, mini) => rpc('foto_presenca', { p_escala: id, p_pin: cred.pin || null, p_token: cred.token || null, p_miniatura: !!mini }),
+      entrarCoordenacao: (pin) => rpc('entrar_coordenacao', { p_pin: pin }),
+      sairCoordenacao: (token) => rpc('sair_coordenacao', { p_token: token }),
+      fotosDoDia: (token, data) => rpc('fotos_do_dia', { p_token: token, p_data: data }),
+      listaCoordenacao: (token) => rpc('lista_coordenacao', { p_token: token }),
       assinar(aoMudar, aoStatus) {
         sb.channel('escala-turismo')
           .on('postgres_changes', { event: '*', schema: 'public', table: 'escalas' }, aoMudar)
@@ -160,13 +151,21 @@
   function apiLocal() {
     const K = 'escala-turismo:teste:v1';
     const ADMIN = '00000000';
-    const vazio = () => ({ escalas: [], pins: {}, mats: {}, checkins: [] });
-    const ler = () => { let db; try { db = JSON.parse(localStorage.getItem(K)); } catch (e) { db = null; } db = db || vazio(); db.mats = db.mats || {}; return db; };
+    const vazio = () => ({ escalas: [], pins: {}, mats: {}, checkins: [], fotos: {}, sessoes: {} });
+    const ler = () => {
+      let db; try { db = JSON.parse(localStorage.getItem(K)); } catch (e) { db = null; }
+      db = db || vazio();
+      for (const k of ['pins', 'mats', 'fotos', 'sessoes']) db[k] = db[k] || {};
+      return db;
+    };
     const gravar = (db) => { try { localStorage.setItem(K, JSON.stringify(db)); return true; } catch (e) { return false; } };
     const err = (m) => ({ ok: false, erro: m });
+    const sessao = () => ({ ok: false, codigo: 'sessao', erro: 'O acesso da coordenação expirou. Entre de novo com o PIN da coordenação.' });
     const papel = (db, id, pin) => (pin === ADMIN ? 'admin' : pin && db.pins[id] === pin ? 'dono' : null);
+    const coordOk = (db, token) => !!(token && db.sessoes[token] && db.sessoes[token] > Date.now());
     const novoId = () => (window.crypto && crypto.randomUUID ? crypto.randomUUID() : 'id-' + Date.now().toString(36) + Math.random().toString(36).slice(2));
     const sobrepoe = (a, b) => a[0] < b[1] && b[0] < a[1];
+    const hashTexto = (s) => { let h = 2166136261; for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619); } return (h >>> 0).toString(16) + ':' + s.length; };
     const ouvintes = [];
     const avisar = () => ouvintes.forEach((f) => f());
     window.addEventListener('storage', (e) => { if (e.key === K) avisar(); });
@@ -199,15 +198,18 @@
       if (Date.now() > b) return err('Esse turno já terminou. Para registrar agora, fale com a coordenação.');
       return null;
     }
-    const paraDataUrl = (blob) => new Promise((res) => { const fr = new FileReader(); fr.onload = () => res(fr.result); fr.readAsDataURL(blob); });
+    const fotoValida = (s, max) => typeof s === 'string' && s.startsWith('data:image/jpeg;base64,/9j/') && s.length <= max;
     const salvar = (db) => { if (!gravar(db)) return err('A memória do modo teste encheu. Use "apagar dados de teste" no aviso amarelo.'); avisar(); return null; };
 
     return {
       modo: 'teste',
-      fotoMax: 900,
+      fotoMax: 720,
       ADMIN,
       limpar() { localStorage.removeItem(K); avisar(); },
-      async carregar() { const db = ler(); return { escalas: db.escalas, checkins: db.checkins }; },
+      async carregar() {
+        const db = ler();
+        return { escalas: db.escalas, checkins: db.checkins.map((c) => ({ id: c.id, escala_id: c.escala_id, criado_em: c.criado_em })) };
+      },
       async reservar(p) {
         const db = ler();
         const v = validaSlot(p); if (v) return v;
@@ -219,6 +221,9 @@
         const lim = limiteDias(db, mat, p.data); if (lim) return lim;
         const nome = limpaNome(p.nome);
         const c = conflito(db, nome, mat, p.data, p.inicio, p.fim); if (c) return c;
+        if (Object.keys(db.pins).some((k) => db.pins[k] === p.pin && db.mats[k] !== mat)) {
+          return { ok: false, codigo: 'pin_repetido', erro: 'Esse PIN já é usado por outra pessoa. Escolha outros 4 números.' };
+        }
         const id = novoId(); const agora = new Date().toISOString();
         db.escalas.push({ id, data: p.data, local: p.local, hora_inicio: p.inicio, hora_fim: p.fim, nome, criado_em: agora, atualizado_em: agora });
         db.pins[id] = p.pin;
@@ -255,22 +260,60 @@
         db.checkins = db.checkins.filter((c) => c.escala_id !== id);
         delete db.pins[id];
         delete db.mats[id];
+        delete db.fotos[id];
         return salvar(db) || { ok: true };
       },
       async conferirCheckin(id, pin) {
         const db = ler(); const e = db.escalas.find((x) => x.id === id);
         if (!e) return err('Esse turno não existe mais.');
         const pp = papel(db, id, pin); if (!pp) return err('PIN incorreto.');
-        return checaCheckin(db, e, pp) || { ok: true, papel: pp };
+        return checaCheckin(db, e, pp) || { ok: true, papel: pp, nome: e.nome, local: e.local, matricula: db.mats[id] || '', agora: Date.now() };
       },
       async checkin(id, pin, f) {
-        const foto = await paraDataUrl(f.foto); const thumb = await paraDataUrl(f.thumb);
         const db = ler(); const e = db.escalas.find((x) => x.id === id);
         if (!e) return err('Esse turno não existe mais.');
         const pp = papel(db, id, pin); if (!pp) return err('PIN incorreto.');
         const ch = checaCheckin(db, e, pp); if (ch) return ch;
-        db.checkins.unshift({ id: novoId(), escala_id: id, foto_url: foto, thumb_url: thumb, observacao: (f.obs || '').trim().slice(0, 200) || null, criado_em: new Date().toISOString() });
-        return salvar(db) || { ok: true };
+        if (!fotoValida(f.foto, 2000000) || !fotoValida(f.thumb, 300000)) return err('Foto inválida. Tire a foto de novo.');
+        const h = hashTexto(f.foto);
+        if (Object.values(db.fotos).some((x) => x.hash === h)) return err('Essa foto já foi enviada antes. Tire uma foto nova, agora.');
+        const agora = new Date().toISOString();
+        const ck = { id: novoId(), escala_id: id, criado_em: agora };
+        db.checkins.unshift(ck);
+        db.fotos[id] = { foto: f.foto, thumb: f.thumb, hash: h, criado_em: agora };
+        return salvar(db) || { ok: true, id: ck.id, criado_em: agora };
+      },
+      async fotoPresenca(id, cred, mini) {
+        const db = ler(); const e = db.escalas.find((x) => x.id === id);
+        if (!e) return err('Esse turno não existe mais.');
+        if (!coordOk(db, cred.token)) {
+          if (!cred.pin) return cred.token ? sessao() : err('Digite o PIN.');
+          if (!papel(db, id, cred.pin)) return err('PIN incorreto.');
+        }
+        const f = db.fotos[id];
+        if (!f) return err('Esse turno não tem foto de presença.');
+        return { ok: true, foto: mini ? f.thumb : f.foto, criado_em: f.criado_em };
+      },
+      async entrarCoordenacao(pin) {
+        if (pin !== ADMIN) return err('PIN da coordenação incorreto.');
+        const db = ler(); const token = novoId().replace(/-/g, ''); const expira = Date.now() + 12 * 3600e3;
+        db.sessoes[token] = expira;
+        return salvar(db) || { ok: true, token, expira_em: new Date(expira).toISOString() };
+      },
+      async sairCoordenacao(token) { const db = ler(); delete db.sessoes[token]; return salvar(db) || { ok: true }; },
+      async fotosDoDia(token, data) {
+        const db = ler(); if (!coordOk(db, token)) return sessao();
+        const itens = db.escalas.filter((e) => e.data === data && db.fotos[e.id])
+          .map((e) => ({ escala_id: e.id, thumb: db.fotos[e.id].thumb, criado_em: db.fotos[e.id].criado_em }))
+          .sort((a, b) => String(b.criado_em).localeCompare(String(a.criado_em)));
+        return { ok: true, itens };
+      },
+      async listaCoordenacao(token) {
+        const db = ler(); if (!coordOk(db, token)) return sessao();
+        const ck = new Map(db.checkins.map((c) => [c.escala_id, c.criado_em]));
+        const linhas = [...db.escalas].sort((a, b) => (a.data + hm(a.hora_inicio) + a.local).localeCompare(b.data + hm(b.hora_inicio) + b.local))
+          .map((e) => ({ id: e.id, data: e.data, local: e.local, inicio: hm(e.hora_inicio), fim: hm(e.hora_fim), nome: e.nome, matricula: db.mats[e.id] || null, presenca_em: ck.get(e.id) || null }));
+        return { ok: true, linhas };
       },
       assinar(aoMudar, aoStatus) { ouvintes.push(aoMudar); aoStatus('teste'); },
     };
@@ -282,14 +325,20 @@
   /* =====================================================================
      ESTADO
      ===================================================================== */
+  function lerCoord() {
+    try { const x = JSON.parse(localStorage.getItem(KEY_TOKEN)); return x && x.token && x.expira > Date.now() ? x : null; } catch (e) { return null; }
+  }
+  const ehCoord = () => !!(S.coord && S.coord.expira > Date.now());
   const S = {
     escalas: [], checkins: [],
     porId: new Map(), porSlot: new Map(), ckPorEscala: new Map(),
     dias: diasDoPeriodo(), dia: null, aba: 'escala',
-    busca: '', filtroMural: 'todos',
+    busca: '',
     meuNome: (() => { try { return localStorage.getItem(KEY_NOME) || ''; } catch (e) { return ''; } })(),
     minhaMatricula: (() => { try { return localStorage.getItem(KEY_MAT) || ''; } catch (e) { return ''; } })(),
     carregado: false, modalId: null,
+    coord: lerCoord(),            // { token, expira }: coordenação entrou neste aparelho
+    fotosDia: null, fotosItens: [], fotosChave: '', fotosErro: '',
   };
 
   function indexar() {
@@ -363,9 +412,20 @@
      ===================================================================== */
   function render() {
     if (S.aba === 'escala') renderEscala();
+    if (S.aba === 'presenca') renderPresenca();
     if (S.aba === 'geral') renderGeral();
-    if (S.aba === 'mural') renderMural();
-    $('#mural-cont').textContent = S.checkins.length ? String(S.checkins.length) : '';
+    renderAbas();
+  }
+
+  function renderAbas() {
+    const abertos = S.carregado ? S.escalas.filter((e) => ehMeu(e) && statusDe(e).podeRegistrar).length : 0;
+    $('#presenca-cont').textContent = abertos ? String(abertos) : '';
+    $('#tab-geral').hidden = !ehCoord();
+    const rod = ehCoord()
+      ? '<span>Coordenação conectada neste aparelho</span> · <button type="button" class="btn-link" data-sair-coord>Sair</button>'
+      : '<button type="button" class="btn-link" data-coord>Acesso da coordenação</button>';
+    const el = $('#rodape');
+    if (el.dataset.html !== rod) { el.innerHTML = rod; el.dataset.html = rod; }
   }
 
   /* ---------- aba Escala ---------- */
@@ -412,7 +472,6 @@
     const hora = `${s.inicio}–${s.fim}`;
     for (const e of s.ocupantes) {
       const st = statusDe(e);
-      const ck = S.ckPorEscala.get(e.id);
       out.push(`
         <li class="turno ocupado st-${st.cod}${ehMeu(e) ? ' meu' : ''}${s.extra ? ' turno-outro' : ''}">
           <button type="button" class="turno-main" data-abrir="${esc(e.id)}" aria-label="${esc(`${hora}, ${e.nome}, ${st.txt}. Ver detalhes`)}">
@@ -421,9 +480,9 @@
               <span class="turno-nome">${esc(e.nome)}</span>
               <span class="chip chip-${st.cod}">${esc(st.txt)}</span>
             </span>
-            ${ck ? `<img class="turno-thumb" src="${esc(ck.thumb_url)}" alt="" loading="lazy" width="44" height="44">` : '<span class="turno-acao" aria-hidden="true">›</span>'}
+            <span class="turno-acao" aria-hidden="true">›</span>
           </button>
-          ${st.podeRegistrar ? `<div class="turno-extra"><button type="button" class="btn btn-ok" data-checkin="${esc(e.id)}">Estou no local</button></div>` : ''}
+          ${st.podeRegistrar ? `<div class="turno-extra"><button type="button" class="btn btn-ok" data-checkin="${esc(e.id)}">${ICO_CAMERA}<span>Estou no local · tirar foto</span></button></div>` : ''}
         </li>`);
     }
     for (let i = s.ocupantes.length; i < s.vagas; i++) {
@@ -491,6 +550,7 @@
   /* ---------- aba Visão geral ---------- */
   function renderGeral() {
     const tab = $('#tabela');
+    if (!ehCoord()) { tab.innerHTML = ''; $('#geral-resumo').innerHTML = ''; $('#fotos-grade').innerHTML = ''; fotosHtml = ''; return; }
     const locs = LOCAIS;
     const cols = locs.flatMap((loc) => turnosDe(loc).map((t) => ({ loc, t })));
     const busca = normaliza(S.busca);
@@ -522,7 +582,7 @@
 
     tab.classList.toggle('filtrando', !!busca);
     tab.innerHTML = `
-      <caption class="print-titulo">${esc(C.titulo || 'Escala')} — ${ddmmaaaa(C.periodo.inicio)} a ${ddmmaaaa(C.periodo.fim)}</caption>
+      <caption class="print-titulo">${esc(C.titulo || 'Escala')} · ${ddmmaaaa(C.periodo.inicio)} a ${ddmmaaaa(C.periodo.fim)}</caption>
       <thead>
         <tr><th rowspan="2">Dia</th>${locs.map((loc) => `<th class="loc" colspan="${turnosDe(loc).length}" style="--cor:${esc(loc.cor)}">${esc(loc.nome)}</th>`).join('')}</tr>
         <tr>${cols.map(({ t }) => `<th>${t.inicio}–${t.fim}</th>`).join('')}</tr>
@@ -535,43 +595,121 @@
       <span>Livres: <strong>${vagas - preench}</strong></span>
       <span>Presenças registradas: <strong>${presencas}</strong></span>
       ${busca ? `<span>“${esc(S.busca.trim())}”: <strong>${achados}</strong> turno${achados === 1 ? '' : 's'}</span>` : ''}`;
+    renderFotosCoord();
   }
 
-  /* ---------- aba No local (mural público) ---------- */
-  function renderMural() {
-    $('#mural-filtros').innerHTML = [{ id: 'todos', nome: 'Todos' }, ...LOCAIS].map((l) =>
-      `<button type="button" data-filtro="${esc(l.id)}" aria-pressed="${S.filtroMural === l.id}">${esc(l.nome)}</button>`).join('');
+  /* ---------- aba No local (registrar presença) ---------- */
+  function turnosDePresenca() {
+    const hoje = hojeIso(); const agora = Date.now();
+    return S.escalas.filter((e) => {
+      const [a, b] = faixa(e.data, e.hora_inicio, e.hora_fim);
+      return e.data === hoje || (agora >= a - ANTEC && agora <= b);
+    }).sort((x, y) => (ehMeu(y) ? 1 : 0) - (ehMeu(x) ? 1 : 0)
+      || (x.data + x.hora_inicio).localeCompare(y.data + y.hora_inicio)
+      || nomeLocal(x.local).localeCompare(nomeLocal(y.local))
+      || x.nome.localeCompare(y.nome));
+  }
 
-    const box = $('#mural');
-    if (!S.carregado) { box.innerHTML = '<p class="vazio-msg">Carregando…</p>'; return; }
-    const itens = S.checkins
-      .map((c) => ({ c, e: S.porId.get(c.escala_id) }))
-      .filter((x) => x.e && (S.filtroMural === 'todos' || x.e.local === S.filtroMural))
-      .sort((a, b) => String(b.c.criado_em).localeCompare(String(a.c.criado_em)));
-    if (!itens.length) { box.innerHTML = '<p class="vazio-msg">Ainda não há registros de presença.</p>'; return; }
-
+  function renderPresenca() {
+    const box = $('#presenca');
+    const intro = `
+      <div class="pres-intro">
+        <span class="pres-ico" aria-hidden="true">${ICO_CAMERA}</span>
+        <div>
+          <h2>Registrar presença</h2>
+          <p>Quando chegar no brinquedo, toque em <strong>Tirar foto</strong> ao lado do seu nome. A foto é tirada na hora, com seu nome, matrícula, local, data e hora. Só a coordenação vê.</p>
+        </div>
+      </div>`;
+    if (!S.carregado) { box.innerHTML = intro + '<p class="vazio-msg">Carregando…</p>'; return; }
     const hoje = hojeIso();
-    const ontem = isoDe(new Date(dUTC(hoje).getTime() - 864e5));
-    let diaAtual = '';
-    box.innerHTML = itens.map(({ c, e }) => {
-      const loc = localPorId(e.local);
-      const dReg = isoDeTs(c.criado_em);
-      let cab = '';
-      if (dReg !== diaAtual) {
-        diaAtual = dReg;
-        cab = `<h3 class="mural-dia">${dReg === hoje ? 'Hoje' : dReg === ontem ? 'Ontem' : esc(dataLonga(dReg))}</h3>`;
-      }
-      return `${cab}
-        <button type="button" class="foto-card" data-foto="${esc(c.id)}">
-          <img src="${esc(c.thumb_url)}" alt="${esc(`Foto de presença de ${e.nome} no ${loc.nome}`)}" loading="lazy" width="480" height="360">
-          <span class="foto-info">
-            <strong>${esc(e.nome)}</strong>
-            <span class="tag" style="--cor:${esc(loc.cor)}">${esc(loc.nome)}</span>
-            <span class="quando">Turno ${esc(dataCurta(e.data))} · ${e.hora_inicio}–${e.hora_fim}</span>
-            <span class="hora-reg">Registrado às ${horaDe(c.criado_em)}</span>
-          </span>
-        </button>`;
-    }).join('');
+    const lista = turnosDePresenca();
+    if (!lista.length) {
+      const agora = Date.now();
+      const prox = S.meuNome ? S.escalas.filter((e) => ehMeu(e) && faixa(e.data, e.hora_inicio, e.hora_fim)[1] > agora)
+        .sort((a, b) => (a.data + a.hora_inicio).localeCompare(b.data + b.hora_inicio))[0] : null;
+      box.innerHTML = `${intro}
+        <div class="vazio-msg pres-vazio">
+          <strong>Hoje não tem turno na escala.</strong>
+          ${prox ? `<span>Seu próximo turno: <strong>${esc(dataCurta(prox.data))} · ${esc(nomeLocal(prox.local))} · ${prox.hora_inicio}–${prox.hora_fim}</strong>.</span>` : ''}
+          <span>O botão para tirar a foto aparece aqui no dia do turno, 1 hora antes de começar.</span>
+        </div>`;
+      return;
+    }
+    box.innerHTML = `${intro}
+      <h3 class="pres-dia">Hoje · ${esc(dataLonga(hoje))}</h3>
+      <ul class="pres-lista">${lista.map((e) => {
+        const loc = localPorId(e.local);
+        const st = statusDe(e);
+        const meu = ehMeu(e);
+        let acao;
+        if (st.cod === 'presente') acao = `<span class="chip chip-presente">${esc(st.txt)}</span>`;
+        else if (st.podeRegistrar) acao = `<button type="button" class="btn btn-ok btn-camera" data-checkin="${esc(e.id)}" aria-label="${esc(`Tirar foto de presença: ${e.nome}, ${loc.nome}, ${e.hora_inicio} às ${e.hora_fim}`)}">${ICO_CAMERA}<span>Tirar foto</span></button>`;
+        else if (st.cod === 'agendado') acao = `<span class="pres-abre">Abre às ${horaDe(faixa(e.data, e.hora_inicio, e.hora_fim)[0] - ANTEC)}</span>`;
+        else acao = '<span class="chip chip-faltou">Sem registro</span>';
+        return `
+          <li class="pres-item${meu ? ' meu' : ''}" style="--cor:${esc(loc.cor)}">
+            <div class="pres-info">
+              <span class="pres-hora">${e.hora_inicio}–${e.hora_fim}${e.data !== hoje ? ` · ${esc(dataCurta(e.data))}` : ''}</span>
+              <strong class="pres-nome">${esc(e.nome)}${meu ? ' <span class="voce">você</span>' : ''}</strong>
+              <span class="tag" style="--cor:${esc(loc.cor)}">${esc(loc.nome)}</span>
+            </div>
+            <div class="pres-acao">${acao}</div>
+          </li>`;
+      }).join('')}</ul>
+      <p class="nota">Seu nome não aparece? Confira na aba Escala se o seu turno está marcado para hoje.</p>`;
+  }
+
+  /* ---------- fotos de presença (só coordenação) ---------- */
+  let fotosReq = 0;
+  let fotosHtml = '';
+  function idsComFotoNoDia(iso) {
+    return S.escalas.filter((e) => e.data === iso && S.ckPorEscala.get(e.id)).map((e) => e.id).sort();
+  }
+  async function carregarFotosDia() {
+    if (!ehCoord() || !S.fotosDia) return;
+    const ids = idsComFotoNoDia(S.fotosDia);
+    const chaveAtual = S.fotosDia + '|' + ids.join(',');
+    if (S.fotosChave === chaveAtual) return;
+    S.fotosChave = chaveAtual;
+    if (!ids.length) { S.fotosItens = []; S.fotosErro = ''; return; }
+    const req = ++fotosReq;
+    const r = await api.fotosDoDia(S.coord.token, S.fotosDia);
+    if (req !== fotosReq) return;
+    if (!r || !r.ok) {
+      if (r && r.codigo === 'sessao') return sairCoordenacao('expirou');
+      S.fotosErro = msgErro(r); S.fotosChave = '';
+    } else {
+      S.fotosItens = r.itens || []; S.fotosErro = '';
+    }
+    renderFotosCoord();
+  }
+  function renderFotosCoord() {
+    const sel = $('#fotos-dia');
+    const hoje = hojeIso();
+    if (!S.fotosDia) S.fotosDia = S.dias.includes(hoje) ? hoje : (S.dia || S.dias[0] || hoje);
+    const opcoes = S.dias.map((d) => `<option value="${d}"${d === S.fotosDia ? ' selected' : ''}>${esc(dataCurta(d))}${d === hoje ? ' (hoje)' : ''}</option>`).join('');
+    if (sel.dataset.html !== opcoes) { sel.innerHTML = opcoes; sel.dataset.html = opcoes; }
+    const grade = $('#fotos-grade');
+    const doDia = S.escalas.filter((e) => e.data === S.fotosDia && S.ckPorEscala.get(e.id))
+      .sort((a, b) => String(S.ckPorEscala.get(b.id).criado_em).localeCompare(String(S.ckPorEscala.get(a.id).criado_em)));
+    const thumbs = new Map((S.fotosItens || []).map((x) => [x.escala_id, x]));
+    const html = !doDia.length ? '<p class="vazio-msg">Nenhuma presença registrada nesse dia ainda.</p>'
+      : doDia.map((e) => {
+        const loc = localPorId(e.local); const ck = S.ckPorEscala.get(e.id); const t = thumbs.get(e.id);
+        return `
+          <button type="button" class="foto-card" data-foto-coord="${esc(e.id)}">
+            ${t ? `<img src="${esc(t.thumb)}" alt="${esc(`Foto de presença de ${e.nome}`)}" width="360" height="270">`
+              : `<span class="foto-carregando">${S.fotosErro ? esc(S.fotosErro) : 'Carregando foto…'}</span>`}
+            <span class="foto-info">
+              <strong>${esc(e.nome)}</strong>
+              <span class="tag" style="--cor:${esc(loc.cor)}">${esc(loc.nome)}</span>
+              <span class="quando">Turno ${e.hora_inicio}–${e.hora_fim}</span>
+              <span class="hora-reg">Registrado às ${horaDe(ck.criado_em)}</span>
+            </span>
+          </button>`;
+      }).join('');
+    if (html !== fotosHtml) { grade.innerHTML = html; fotosHtml = html; }
+    carregarFotosDia();
   }
 
   /* =====================================================================
@@ -593,7 +731,11 @@
     }
   }
   function fecharModal() { if (modal.open) modal.close(); }
-  modal.addEventListener('close', () => { if (limparModal) { limparModal(); limparModal = null; } S.modalId = null; corpo.innerHTML = ''; });
+  modal.addEventListener('close', () => {
+    if (modal.open) return; // outro conteúdo já foi aberto antes deste aviso chegar
+    if (limparModal) { limparModal(); limparModal = null; }
+    S.modalId = null; corpo.innerHTML = '';
+  });
   modal.addEventListener('click', (ev) => {
     if (ev.target === modal) return fecharModal(); // clique fora
     const b = ev.target.closest('[data-fechar]');
@@ -647,7 +789,7 @@
         <label class="campo campo-pin">Crie um PIN de 4 números
           <input name="pin" type="text" inputmode="numeric" pattern="[0-9]{4}" autocomplete="off" required placeholder="0000">
         </label>
-        <p class="ajuda">Guarde esse PIN: ele é pedido para editar, cancelar e registrar presença. Pode usar o mesmo em todos os seus turnos.</p>
+        <p class="ajuda">Guarde esse PIN: ele é pedido para editar, cancelar e registrar presença. Use o mesmo em todos os seus turnos. Cada pessoa tem um PIN diferente: se alguém já usa esses números, o site pede outros.</p>
         <div class="modal-acoes">
           <button type="button" class="btn btn-sec" data-fechar>Voltar</button>
           <button type="submit" class="btn btn-pri">Confirmar horário</button>
@@ -689,14 +831,10 @@
       <h2 id="modal-titulo">${esc(e.nome)}</h2>
       ${resumoHtml(loc, e.data, e.hora_inicio, e.hora_fim)}
       <p><span class="chip chip-${st.cod}">${esc(st.txt)}</span></p>
-      ${ck ? `
-        <figure class="registro">
-          <img src="${esc(ck.foto_url)}" alt="${esc(`Foto de presença de ${e.nome}`)}">
-          <figcaption>Presença registrada às <strong>${horaDe(ck.criado_em)}</strong> de ${ddmm(isoDeTs(ck.criado_em))}
-            ${ck.observacao ? `<em>“${esc(ck.observacao)}”</em>` : ''}</figcaption>
-        </figure>` : ''}
+      ${ck ? `<p class="registro-ok">Presença registrada às <strong>${horaDe(ck.criado_em)}</strong> de ${ddmm(isoDeTs(ck.criado_em))}, com foto.</p>` : ''}
       <div class="acoes-col">
-        ${st.podeRegistrar ? '<button type="button" class="btn btn-ok" data-ir="checkin">Estou no local</button>' : ''}
+        ${st.podeRegistrar ? `<button type="button" class="btn btn-ok" data-ir="checkin">${ICO_CAMERA}<span>Estou no local · tirar foto</span></button>` : ''}
+        ${ck ? '<button type="button" class="btn btn-sec" data-ir="foto">Ver foto de presença</button>' : ''}
         <div class="acoes-lin">
           <button type="button" class="btn btn-sec" data-ir="editar">Editar</button>
           <button type="button" class="btn btn-perigo" data-ir="cancelar">Cancelar turno</button>
@@ -708,6 +846,7 @@
         const b = ev.target.closest('[data-ir]');
         if (!b) return;
         if (b.dataset.ir === 'checkin') modalCheckin(id);
+        if (b.dataset.ir === 'foto') modalVerFoto(id);
         if (b.dataset.ir === 'editar') modalEditar(id);
         if (b.dataset.ir === 'cancelar') modalCancelar(id);
       });
@@ -830,100 +969,278 @@
     }, id);
   }
 
-  /* ---------- estou no local (foto) ---------- */
+  /* ---------- registrar presença: PIN → câmera ao vivo → conferir → enviar ---------- */
   function modalCheckin(id) {
     const e = S.porId.get(id);
     if (!e) return toast('Esse turno não existe mais.', true);
     const loc = localPorId(e.local);
-    let pronta = null;
-    let previaUrl = null;
+    let pin = '', info = null, offset = 0, stream = null, frente = true, pronta = null, relogio = null;
     abrirModal(`
-      <form novalidate>
-        <h2 id="modal-titulo">Estou no local</h2>
+      <div class="checkin">
+        <h2 id="modal-titulo">Registrar presença</h2>
         ${resumoHtml(loc, e.data, e.hora_inicio, e.hora_fim)}
+        <p class="checkin-nome">${esc(e.nome)}</p>
         <div class="erro-msg" hidden></div>
-        <label class="foto-campo">
-          ${ICO_CAMERA}
-          <span>Tirar foto no local</span>
-          <small>Mostre você no ${esc(loc.nome)}</small>
-          <input type="file" name="foto" accept="image/*" capture="environment">
-        </label>
-        <div class="foto-previa" hidden>
-          <img alt="Prévia da foto">
-          <button type="button" class="btn btn-sec btn-sm" data-trocar>Trocar foto</button>
+
+        <form class="passo" data-passo="pin" novalidate>
+          ${campoPin('Digite seu PIN (a senha de 4 números)', '')}
+          <p class="ajuda">Depois, a câmera abre para você tirar a foto na hora. Se o celular perguntar, toque em <strong>Permitir</strong>.</p>
+          <div class="modal-acoes">
+            <button type="button" class="btn btn-sec" data-fechar>Voltar</button>
+            <button type="submit" class="btn btn-ok">${ICO_CAMERA}<span>Abrir a câmera</span></button>
+          </div>
+        </form>
+
+        <div class="passo" data-passo="camera" hidden>
+          <div class="camera frente">
+            <video playsinline muted autoplay></video>
+            <div class="camera-carimbo" aria-hidden="true"></div>
+            <p class="camera-espera">Abrindo a câmera…</p>
+          </div>
+          <div class="camera-acoes">
+            <button type="button" class="btn-redondo" data-virar aria-label="Virar a câmera">${ICO_VIRAR}</button>
+            <button type="button" class="btn-disparo" data-disparar aria-label="Tirar a foto" disabled>${ICO_CAMERA}</button>
+            <span class="btn-redondo vazio" aria-hidden="true"></span>
+          </div>
+          <p class="ajuda camera-dica">Mostre você e o brinquedo. Toque no botão verde para tirar a foto.</p>
+          <div class="camera-alternativa" hidden>
+            <p class="ajuda">Se a câmera não abriu aqui, use a câmera do celular:</p>
+            <label class="btn btn-pri">${ICO_CAMERA}<span>Abrir a câmera do celular</span><input type="file" accept="image/*" capture="user" hidden></label>
+          </div>
         </div>
-        <label class="campo">Observação <small>opcional</small>
-          <input name="obs" maxlength="200" placeholder="Ex.: brinquedo funcionando normalmente">
-        </label>
-        ${campoPin('Seu PIN', '')}
-        <p class="ajuda">A foto e o horário do registro ficam públicos na aba “No local”.</p>
-        <div class="modal-acoes">
-          <button type="button" class="btn btn-sec" data-voltar>Voltar</button>
-          <button type="submit" class="btn btn-ok">Registrar presença</button>
+
+        <div class="passo" data-passo="conferir" hidden>
+          <img class="foto-final" alt="Foto que será enviada">
+          <p class="ajuda">Confira se aparecem você e o brinquedo.</p>
+          <div class="modal-acoes">
+            <button type="button" class="btn btn-sec" data-outra>Tirar outra</button>
+            <button type="button" class="btn btn-ok" data-enviar>Enviar foto</button>
+          </div>
         </div>
-      </form>`, (el) => {
-      const form = el.querySelector('form');
-      const campo = el.querySelector('.foto-campo');
-      const previa = el.querySelector('.foto-previa');
-      form.querySelector('[data-voltar]').addEventListener('click', () => modalDetalhe(id));
-      el.querySelector('[data-trocar]').addEventListener('click', () => form.foto.click());
-      form.foto.addEventListener('change', async () => {
-        const file = form.foto.files && form.foto.files[0];
-        if (!file) return;
-        erroNoForm(form, '');
-        campo.querySelector('span').textContent = 'Preparando a foto…';
+      </div>`, (el) => {
+      const box = el.querySelector('.checkin');
+      const form = el.querySelector('[data-passo="pin"]');
+      const cam = el.querySelector('.camera');
+      const video = el.querySelector('video');
+      const espera = el.querySelector('.camera-espera');
+      const disparo = el.querySelector('[data-disparar]');
+      const alternativa = el.querySelector('.camera-alternativa');
+      const arquivo = alternativa.querySelector('input');
+      const carimboAoVivo = el.querySelector('.camera-carimbo');
+      const fotoFinal = el.querySelector('.foto-final');
+
+      const passo = (nome) => { for (const p of el.querySelectorAll('[data-passo]')) p.hidden = p.dataset.passo !== nome; };
+      const linhas = () => {
+        const t = Date.now() + offset;
+        return [`${loc.nome} · ${LOCAL_EVENTO}`, `${ddmmaaaa(isoDeTs(t))} às ${horaDe(t)}`, (info && info.nome) || e.nome, `Matrícula ${(info && info.matricula) || '—'}`];
+      };
+      const mostrarCarimbo = () => { carimboAoVivo.innerHTML = linhas().map((l) => `<span>${esc(l)}</span>`).join(''); };
+      function desligar() { pararCamera(stream); stream = null; video.srcObject = null; clearInterval(relogio); relogio = null; }
+      function semCamera(msg) {
+        desligar();
+        espera.hidden = false; espera.textContent = msg;
+        disparo.disabled = true;
+        alternativa.hidden = false;
+      }
+      async function ligar() {
+        desligar();
+        erroNoForm(box, '');
+        espera.hidden = false; espera.textContent = 'Abrindo a câmera…';
+        disparo.disabled = true; alternativa.hidden = true;
+        cam.classList.toggle('frente', frente);
+        mostrarCarimbo(); relogio = setInterval(mostrarCarimbo, 10000);
+        if (!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia)) return semCamera('Este navegador não abre a câmera aqui dentro.');
         try {
-          pronta = await prepararFoto(file, e, loc);
-          if (previaUrl) URL.revokeObjectURL(previaUrl);
-          previaUrl = URL.createObjectURL(pronta.foto);
-          previa.querySelector('img').src = previaUrl;
-          previa.hidden = false; campo.hidden = true;
+          stream = await navigator.mediaDevices.getUserMedia({ audio: false, video: { facingMode: frente ? 'user' : 'environment', width: { ideal: 1280 }, height: { ideal: 1280 } } });
+          video.srcObject = stream;
+          await video.play().catch(() => {});
+          espera.hidden = true; disparo.disabled = false;
         } catch (err) {
-          pronta = null;
-          erroNoForm(form, 'Não consegui ler essa foto. Tente tirar de novo (ou use JPG/PNG).');
+          const negou = err && (err.name === 'NotAllowedError' || err.name === 'SecurityError');
+          semCamera(negou ? 'O celular não deixou usar a câmera. Toque em Permitir quando ele perguntar.' : 'Não foi possível abrir a câmera.');
         }
-        campo.querySelector('span').textContent = 'Tirar foto no local';
-      });
+      }
+      function prontaParaConferir(p) {
+        pronta = p;
+        fotoFinal.src = p.foto;
+        desligar();
+        passo('conferir');
+      }
+
+      form.pin.addEventListener('input', () => { form.pin.value = form.pin.value.replace(/\D/g, '').slice(0, 12); });
       form.addEventListener('submit', async (ev) => {
         ev.preventDefault();
-        const pin = form.pin.value.trim();
-        if (!pronta) return erroNoForm(form, 'Tire a foto antes de registrar.');
-        if (!pin) return erroNoForm(form, 'Digite seu PIN.');
-        erroNoForm(form, '');
+        const v = form.pin.value.trim();
+        if (!v) return erroNoForm(box, 'Digite seu PIN.');
+        erroNoForm(box, '');
         const btn = form.querySelector('[type=submit]');
         ocupado(btn, 'Conferindo…');
-        const r1 = await api.conferirCheckin(id, pin);
-        if (!r1 || !r1.ok) { ocupado(btn, null); erroNoForm(form, msgErro(r1)); return; }
-        ocupado(btn, 'Enviando foto…');
-        const r2 = await api.checkin(id, pin, { foto: pronta.foto, thumb: pronta.thumb, obs: form.obs.value });
+        const r = await api.conferirCheckin(id, v);
         ocupado(btn, null);
-        if (!r2 || !r2.ok) { erroNoForm(form, msgErro(r2)); return; }
+        if (!r || !r.ok) return erroNoForm(box, msgErro(r));
+        pin = v; info = r; offset = (Number(r.agora) || Date.now()) - Date.now();
+        passo('camera');
+        ligar();
+      });
+      el.querySelector('[data-virar]').addEventListener('click', () => { frente = !frente; ligar(); });
+      disparo.addEventListener('click', () => {
+        if (!video.videoWidth) return;
+        prontaParaConferir(montarFoto(video, video.videoWidth, video.videoHeight, linhas()));
+      });
+      arquivo.addEventListener('change', async () => {
+        const f = arquivo.files && arquivo.files[0];
+        arquivo.value = '';
+        if (!f) return;
+        if (!f.lastModified || Math.abs(Date.now() - f.lastModified) > 3 * 60000) {
+          return erroNoForm(box, 'Essa foto não foi tirada agora. Tire uma foto nova com a câmera.');
+        }
+        try {
+          const { img, url } = await carregarImagem(f);
+          try { prontaParaConferir(montarFoto(img, img.naturalWidth, img.naturalHeight, linhas())); } finally { URL.revokeObjectURL(url); }
+        } catch (err) {
+          erroNoForm(box, 'Não consegui ler essa foto. Tente de novo.');
+        }
+      });
+      el.querySelector('[data-outra]').addEventListener('click', () => { pronta = null; passo('camera'); ligar(); });
+      el.querySelector('[data-enviar]').addEventListener('click', async (ev) => {
+        if (!pronta) return;
+        const btn = ev.currentTarget;
+        erroNoForm(box, '');
+        ocupado(btn, 'Enviando…');
+        const r = await api.checkin(id, pin, pronta);
+        ocupado(btn, null);
+        if (!r || !r.ok) return erroNoForm(box, msgErro(r));
         fecharModal();
-        toast(`Presença registrada às ${horaDe(Date.now())}. Bom trabalho!`);
+        toast(`Presença registrada às ${horaDe(r.criado_em || Date.now() + offset)}. Bom trabalho!`);
         await recarregar();
       });
-      return () => { if (previaUrl) URL.revokeObjectURL(previaUrl); };
+      return desligar;
     }, id);
   }
 
-  /* ---------- foto ampliada (mural) ---------- */
-  function modalFoto(ckId) {
-    const c = S.checkins.find((x) => x.id === ckId);
-    const e = c && S.porId.get(c.escala_id);
-    if (!e) return;
+  /* ---------- ver a foto de presença (dono com PIN, ou coordenação) ---------- */
+  function modalVerFoto(id) {
+    const e = S.porId.get(id);
+    if (!e) return toast('Esse turno não existe mais.', true);
     const loc = localPorId(e.local);
+    const coord = ehCoord();
     abrirModal(`
-      <h2 id="modal-titulo">${esc(e.nome)}</h2>
-      ${resumoHtml(loc, e.data, e.hora_inicio, e.hora_fim)}
-      <figure class="registro">
-        <img src="${esc(c.foto_url)}" alt="${esc(`Foto de presença de ${e.nome} no ${loc.nome}`)}">
-        <figcaption>Registrado às <strong>${horaDe(c.criado_em)}</strong> de ${ddmm(isoDeTs(c.criado_em))}
-          ${c.observacao ? `<em>“${esc(c.observacao)}”</em>` : ''}</figcaption>
-      </figure>
-      <div class="modal-acoes"><button type="button" class="btn btn-sec" data-fechar>Fechar</button></div>`, null, e.id);
+      <div class="ver-foto">
+        <h2 id="modal-titulo">Foto de presença</h2>
+        <p class="checkin-nome">${esc(e.nome)}</p>
+        ${resumoHtml(loc, e.data, e.hora_inicio, e.hora_fim)}
+        <div class="erro-msg" hidden></div>
+        <form class="foto-pin" novalidate${coord ? ' hidden' : ''}>
+          <p class="ajuda" style="margin-top:0">Só a própria pessoa e a coordenação veem a foto. Digite o PIN deste turno.</p>
+          ${campoPin('PIN', '')}
+          <div class="modal-acoes"><button type="submit" class="btn btn-pri">Ver foto</button></div>
+        </form>
+        <p class="nota foto-espera"${coord ? '' : ' hidden'}>Abrindo a foto…</p>
+        <figure class="registro" hidden>
+          <img alt="${esc(`Foto de presença de ${e.nome}`)}">
+          <figcaption></figcaption>
+        </figure>
+        <div class="modal-acoes"><button type="button" class="btn btn-sec" data-voltar>Voltar</button></div>
+      </div>`, (el) => {
+      const box = el.querySelector('.ver-foto');
+      const form = el.querySelector('.foto-pin');
+      const fig = el.querySelector('.registro');
+      const espera = el.querySelector('.foto-espera');
+      async function buscar(cred, btn) {
+        erroNoForm(box, '');
+        if (btn) ocupado(btn, 'Abrindo…');
+        const r = await api.fotoPresenca(id, cred, false);
+        if (btn) ocupado(btn, null);
+        espera.hidden = true;
+        if (!r || !r.ok) {
+          if (r && r.codigo === 'sessao') { sairCoordenacao('expirou'); form.hidden = false; }
+          return erroNoForm(box, msgErro(r));
+        }
+        fig.querySelector('img').src = r.foto;
+        fig.querySelector('figcaption').innerHTML = `Recebida às <strong>${horaDe(r.criado_em)}</strong> de ${ddmm(isoDeTs(r.criado_em))} (hora oficial do servidor).`;
+        fig.hidden = false; form.hidden = true;
+      }
+      form.pin.addEventListener('input', () => { form.pin.value = form.pin.value.replace(/\D/g, '').slice(0, 12); });
+      form.addEventListener('submit', (ev) => {
+        ev.preventDefault();
+        const v = form.pin.value.trim();
+        if (!v) return erroNoForm(box, 'Digite o PIN.');
+        buscar({ pin: v }, form.querySelector('[type=submit]'));
+      });
+      el.querySelector('[data-voltar]').addEventListener('click', () => modalDetalhe(id));
+      if (coord) buscar({ token: S.coord.token });
+    }, id);
   }
 
-  /* ---------- tratamento da foto: reduz, carimba e gera miniatura ---------- */
+  /* ---------- acesso da coordenação ---------- */
+  function modalCoordenacao() {
+    abrirModal(`
+      <form novalidate>
+        <h2 id="modal-titulo">Acesso da coordenação</h2>
+        <p class="ajuda" style="margin-top:0">Libera a Visão geral, as fotos de presença e a planilha neste aparelho por 12 horas.</p>
+        <div class="erro-msg" hidden></div>
+        ${campoPin('PIN da coordenação', '')}
+        <div class="modal-acoes">
+          <button type="button" class="btn btn-sec" data-fechar>Voltar</button>
+          <button type="submit" class="btn btn-pri">Entrar</button>
+        </div>
+      </form>`, (el) => {
+      const form = el.querySelector('form');
+      form.pin.addEventListener('input', () => { form.pin.value = form.pin.value.replace(/\D/g, '').slice(0, 12); });
+      form.addEventListener('submit', async (ev) => {
+        ev.preventDefault();
+        const pin = form.pin.value.trim();
+        if (!pin) return erroNoForm(form, 'Digite o PIN da coordenação.');
+        const btn = form.querySelector('[type=submit]');
+        ocupado(btn, 'Entrando…');
+        const r = await api.entrarCoordenacao(pin);
+        ocupado(btn, null);
+        if (!r || !r.ok) return erroNoForm(form, msgErro(r));
+        S.coord = { token: r.token, expira: Date.parse(r.expira_em) || Date.now() + 12 * 3600e3 };
+        try { localStorage.setItem(KEY_TOKEN, JSON.stringify(S.coord)); } catch (e) { /* sem armazenamento */ }
+        fecharModal();
+        toast('Acesso da coordenação liberado neste aparelho.');
+        trocarAba('geral');
+      });
+    });
+  }
+  function sairCoordenacao(motivo) {
+    const token = S.coord && S.coord.token;
+    S.coord = null; S.fotosItens = []; S.fotosChave = ''; S.fotosErro = ''; fotosHtml = '';
+    try { localStorage.removeItem(KEY_TOKEN); } catch (e) { /* */ }
+    if (token && motivo !== 'expirou') api.sairCoordenacao(token);
+    if (S.aba === 'geral') trocarAba('escala'); else render();
+    toast(motivo === 'expirou' ? 'O acesso da coordenação expirou. Entre de novo.' : 'Você saiu do acesso da coordenação.', motivo === 'expirou');
+  }
+
+  /* ---------- planilha (coordenação) ---------- */
+  async function baixarPlanilha(btn) {
+    if (!ehCoord()) return modalCoordenacao();
+    ocupado(btn, 'Gerando…');
+    const r = await api.listaCoordenacao(S.coord.token);
+    ocupado(btn, null);
+    if (!r || !r.ok) {
+      if (r && r.codigo === 'sessao') return sairCoordenacao('expirou');
+      return toast(msgErro(r), true);
+    }
+    const cel = (v) => { const t = String(v ?? ''); return /[";\n]/.test(t) ? `"${t.replace(/"/g, '""')}"` : t; };
+    const linhas = [['Data', 'Dia', 'Brinquedo', 'Início', 'Fim', 'Nome', 'Matrícula', 'Presença']];
+    for (const x of r.linhas || []) {
+      const fim = faixa(x.data, x.inicio, x.fim)[1];
+      const pres = x.presenca_em ? `${ddmm(isoDeTs(x.presenca_em))} ${horaDe(x.presenca_em)}` : fim <= Date.now() ? 'sem registro' : 'agendado';
+      linhas.push([ddmmaaaa(x.data), SEM_LONGO[dUTC(x.data).getUTCDay()], nomeLocal(x.local), x.inicio, x.fim, x.nome, x.matricula || '', pres]);
+    }
+    const csv = '﻿' + linhas.map((l) => l.map(cel).join(';')).join('\r\n');
+    const url = URL.createObjectURL(new Blob([csv], { type: 'text/csv;charset=utf-8' }));
+    const a = document.createElement('a');
+    a.href = url; a.download = `escala-turismo-${hojeIso()}.csv`;
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 5000);
+    toast('Planilha baixada.');
+  }
+
+  /* ---------- foto: câmera, marca d'água no canto e miniatura ---------- */
+  function pararCamera(stream) { if (stream) stream.getTracks().forEach((t) => t.stop()); }
   function carregarImagem(file) {
     return new Promise((res, rej) => {
       const url = URL.createObjectURL(file);
@@ -933,48 +1250,53 @@
       img.src = url;
     });
   }
-  function desenhar(img, max, legenda) {
-    const w0 = img.naturalWidth, h0 = img.naturalHeight;
+  function caminhoArredondado(cx, x, y, w, h, r) {
+    cx.beginPath();
+    cx.moveTo(x + r, y);
+    cx.arcTo(x + w, y, x + w, y + h, r); cx.arcTo(x + w, y + h, x, y + h, r);
+    cx.arcTo(x, y + h, x, y, r); cx.arcTo(x, y, x + w, y, r);
+    cx.closePath();
+  }
+  // Desenha a foto e, se houver linhas, a marca d'água no canto inferior esquerdo.
+  function carimbar(fonte, w0, h0, max, linhas) {
     const k = Math.min(1, max / Math.max(w0, h0));
     const w = Math.max(1, Math.round(w0 * k)), h = Math.max(1, Math.round(h0 * k));
     const cv = document.createElement('canvas');
     cv.width = w; cv.height = h;
     const cx = cv.getContext('2d');
-    cx.drawImage(img, 0, 0, w, h);
-    if (legenda) {
-      const fs = Math.max(14, Math.round(Math.min(w, h) * 0.042));
-      const p = Math.round(fs * 0.7);
-      const faixaH = Math.round(fs * 2.35 + p * 2);
-      cx.fillStyle = 'rgba(0,0,0,.6)';
-      cx.fillRect(0, h - faixaH, w, faixaH);
-      cx.fillStyle = '#fff';
-      cx.textBaseline = 'top';
-      cx.font = `700 ${fs}px system-ui, -apple-system, Segoe UI, Roboto, sans-serif`;
-      cx.fillText(legenda[0], p, h - faixaH + p, w - p * 2);
-      cx.font = `400 ${Math.round(fs * 0.85)}px system-ui, -apple-system, Segoe UI, Roboto, sans-serif`;
-      cx.fillText(legenda[1], p, h - faixaH + p + Math.round(fs * 1.3), w - p * 2);
+    cx.drawImage(fonte, 0, 0, w, h);
+    if (linhas && linhas.length) {
+      const base = Math.min(w, h);
+      const fs = Math.max(12, Math.round(base * 0.04));
+      const tam = linhas.map((_, i) => (i === 0 ? fs : Math.round(fs * 0.88)));
+      const peso = (i) => (i === 0 || i === 2 ? 700 : 500);
+      const fonteDe = (i) => `${peso(i)} ${tam[i]}px system-ui, -apple-system, "Segoe UI", Roboto, Arial, sans-serif`;
+      const passo = tam.map((t) => Math.round(t * 1.32));
+      const pad = Math.round(fs * 0.7), barra = Math.max(3, Math.round(fs * 0.24)), m = Math.round(base * 0.03);
+      const larg = linhas.map((l, i) => { cx.font = fonteDe(i); return cx.measureText(l).width; });
+      const bw = Math.min(w - m * 2, Math.ceil(Math.max(...larg)) + pad * 2 + barra);
+      const bh = pad * 2 + passo.slice(0, -1).reduce((s, v) => s + v, 0) + tam[tam.length - 1];
+      const x = m, y = h - m - bh, r = Math.round(fs * 0.45);
+      cx.fillStyle = 'rgba(15, 23, 42, 0.64)';
+      caminhoArredondado(cx, x, y, bw, bh, r); cx.fill();
+      cx.fillStyle = '#F59E0B';
+      cx.fillRect(x, y + r, barra, bh - r * 2);
+      cx.fillStyle = '#FFFFFF'; cx.textBaseline = 'top';
+      let ty = y + pad;
+      linhas.forEach((l, i) => { cx.font = fonteDe(i); cx.fillText(l, x + pad + barra, ty, bw - pad * 2 - barra); ty += passo[i]; });
     }
     return cv;
   }
-  const paraBlob = (cv, q) => new Promise((res, rej) => cv.toBlob((b) => (b ? res(b) : rej(new Error('falha ao gerar jpg'))), 'image/jpeg', q));
-  async function prepararFoto(file, e, loc) {
-    const { img, url } = await carregarImagem(file);
-    try {
-      const agora = Date.now();
-      const leg = [`${loc.nome} · ${e.nome}`, `${ddmmaaaa(isoDeTs(agora))} às ${horaDe(agora)} · turno ${e.hora_inicio}–${e.hora_fim}`];
-      const foto = await paraBlob(desenhar(img, api.fotoMax, leg), 0.82);
-      const thumb = await paraBlob(desenhar(img, 480, null), 0.72);
-      return { foto, thumb };
-    } finally {
-      URL.revokeObjectURL(url);
-    }
+  function montarFoto(fonte, w0, h0, linhas) {
+    const cv = carimbar(fonte, w0, h0, api.fotoMax, linhas);
+    return { foto: cv.toDataURL('image/jpeg', 0.8), thumb: carimbar(cv, cv.width, cv.height, 360, null).toDataURL('image/jpeg', 0.7) };
   }
 
   /* =====================================================================
      COMPARTILHAR, TOAST, CONEXÃO
      ===================================================================== */
   function textoDoDia(iso) {
-    const linhas = [`*${C.titulo || 'Escala'} — ${dataLonga(iso)}*`, ''];
+    const linhas = [`*${C.titulo || 'Escala'} · ${dataLonga(iso)}*`, ''];
     for (const loc of locaisVisiveis()) {
       const slots = slotsDe(iso, loc);
       if (!slots.length) continue;
@@ -1059,19 +1381,22 @@
   /* =====================================================================
      NAVEGAÇÃO E EVENTOS
      ===================================================================== */
-  const ABAS = { escala: '', geral: '#geral', mural: '#no-local' };
+  const ABAS = { escala: '', presenca: '#no-local', geral: '#geral' };
   function trocarAba(aba, mexerHash = true) {
     if (!ABAS.hasOwnProperty(aba)) aba = 'escala';
+    const pediuCoordenacao = aba === 'geral' && !ehCoord();
+    if (pediuCoordenacao) aba = 'escala';
     S.aba = aba;
     for (const b of document.querySelectorAll('.abas [data-aba]')) b.setAttribute('aria-selected', String(b.dataset.aba === aba));
     for (const id of Object.keys(ABAS)) $('#aba-' + id).hidden = id !== aba;
     if (mexerHash) history.replaceState(null, '', ABAS[aba] || location.pathname + location.search);
     render();
     if (aba === 'escala') centralizarDia();
+    if (pediuCoordenacao) modalCoordenacao();
   }
   function abaDoHash() {
     const h = location.hash;
-    return h === '#geral' ? 'geral' : h === '#no-local' || h === '#mural' ? 'mural' : 'escala';
+    return h === '#geral' || h === '#coordenacao' ? 'geral' : h === '#no-local' || h === '#mural' || h === '#presenca' ? 'presenca' : 'escala';
   }
 
   function selecionarDia(iso) {
@@ -1095,9 +1420,11 @@
     if ((b = t.closest('[data-reservar]'))) return modalReservar(b.dataset.reservar);
     if ((b = t.closest('[data-checkin]'))) return modalCheckin(b.dataset.checkin);
     if ((b = t.closest('[data-abrir]'))) return modalDetalhe(b.dataset.abrir);
-    if ((b = t.closest('[data-foto]'))) return modalFoto(b.dataset.foto);
+    if ((b = t.closest('[data-foto-coord]'))) return modalVerFoto(b.dataset.fotoCoord);
     if ((b = t.closest('[data-ir-dia]'))) return selecionarDia(b.dataset.irDia);
-    if ((b = t.closest('[data-filtro]'))) { S.filtroMural = b.dataset.filtro; return renderMural(); }
+    if (t.closest('[data-coord]')) return modalCoordenacao();
+    if (t.closest('[data-sair-coord]')) return sairCoordenacao();
+    if ((b = t.closest('[data-csv]'))) return baixarPlanilha(b);
     if (t.closest('[data-compartilhar]')) return compartilharDia();
     if (t.closest('[data-esquecer]')) { S.meuNome = ''; S.minhaMatricula = ''; try { localStorage.removeItem(KEY_MAT); } catch (e) { /* */ } try { localStorage.removeItem(KEY_NOME); } catch (e) { /* */ } return renderEscala(); }
     if (t.closest('[data-limpar-teste]')) {
@@ -1106,6 +1433,7 @@
   });
 
   $('#busca').addEventListener('input', (ev) => { S.busca = ev.target.value; renderGeral(); });
+  $('#fotos-dia').addEventListener('change', (ev) => { S.fotosDia = ev.target.value; S.fotosItens = []; S.fotosChave = ''; S.fotosErro = ''; renderFotosCoord(); });
   $('#btn-imprimir').addEventListener('click', () => window.print());
 
   document.addEventListener('visibilitychange', () => { if (!document.hidden) recarregar(); });

@@ -1,10 +1,10 @@
-# Escala do Turismo — Carrossel Aviões e Chapéu Mexicano
+# Escala Brinquedos Praça 9 de Dezembro (Carrossel Aviões e Chapéu Mexicano)
 
-Site para a equipe escolher dia e horário de trabalho, ver o que está livre e quem está em cada turno, e registrar presença com foto ("Estou no local"). Tudo atualiza em tempo real para quem estiver com o site aberto.
+Site para a equipe escolher dia e horário de trabalho, ver o que está livre e quem está em cada turno, e registrar presença com uma foto tirada na hora. Tudo atualiza em tempo real para quem estiver com o site aberto.
 
-- **Escala**: dias em faixa no topo (com quantas vagas faltam), turnos de cada brinquedo, botão *Escolher* nos horários livres.
-- **Visão geral**: tabela do período inteiro, busca por nome, botão de imprimir.
-- **No local**: mural público com as fotos de presença. Link direto: `.../#no-local`.
+- **Escala** (todos): dias em faixa no topo (com quantas vagas faltam), turnos de cada brinquedo, botão *Escolher* nos horários livres.
+- **No local** (todos): turnos de hoje com o botão **Tirar foto**. A câmera abre dentro do site e a foto sai com marca d'água (local, data e hora, nome e matrícula). Link direto: `.../#no-local`.
+- **Visão geral** (só coordenação): tabela do período inteiro, fotos de presença do dia, busca, planilha com matrícula e impressão. Abre pelo link *Acesso da coordenação*, no fim da página, ou por `.../#geral`.
 
 Hospedagem: **GitHub Pages** (site) + **Supabase** (banco, fotos e tempo real), os dois no plano gratuito.
 
@@ -64,27 +64,30 @@ A chave publishable fica visível no `config.js`, e isso é esperado: ela só pe
 ## Como a equipe usa
 
 1. Abre o site, escolhe o dia e toca em **Escolher** num horário livre.
-2. Digita o nome, o **número de matrícula** e cria um **PIN de 4 números** (pode ser o mesmo em todos os turnos). Cada matrícula pode escolher turnos em até **2 dias**; dois turnos no mesmo dia contam como um dia só.
+2. Digita o nome, o **número de matrícula** e cria um **PIN de 4 números** (o mesmo em todos os seus turnos). Cada pessoa tem um PIN diferente: se outra pessoa já usa aqueles números, o site pede outros. Cada matrícula pode escolher turnos em até **2 dias**; dois turnos no mesmo dia contam como um dia só.
 3. Para trocar ou cancelar: toca no próprio nome → **Editar** ou **Cancelar turno** → PIN.
-4. No dia, a partir de 1 hora antes do turno até o fim dele, aparece o botão **Estou no local**: tira a foto, digita o PIN e registra. A foto sai com nome, local, data e hora carimbados, e o horário oficial é o do servidor.
+4. No dia, a partir de 1 hora antes do turno até o fim dele, abre a aba **No local** e toca em **Tirar foto** ao lado do próprio nome. Digita o PIN, permite a câmera, tira a foto e toca em **Enviar foto**. A foto sai com marca d'água no canto (local, data e hora, nome e matrícula), e o horário oficial é o do servidor. Não dá para escolher foto da galeria, e a mesma foto não pode ser enviada duas vezes.
 
 ### Regras automáticas
 
 - Horário lotado não aceita mais ninguém (mesmo se duas pessoas tentarem ao mesmo tempo).
 - A mesma pessoa não pode estar em dois lugares no mesmo horário.
 - 5 PINs errados seguidos bloqueiam aquele turno por 10 minutos.
+- A foto de presença só aparece para a própria pessoa (com o PIN) e para a coordenação.
 - Depois que o turno começa, ou depois do registro de presença, só a **coordenação** troca ou cancela.
 
 ### Coordenação
 
-O PIN da coordenação funciona em qualquer campo de PIN: edita e cancela qualquer turno a qualquer momento, e registra presença fora do horário (ex.: celular da pessoa sem bateria).
+No fim da página, **Acesso da coordenação** pede o PIN da coordenação e libera a aba **Visão geral** naquele aparelho por 12 horas: tabela do período, fotos de presença de cada dia (toque para ampliar), **Baixar planilha** (com matrícula e horário da presença) e **Imprimir**. Para sair antes, toque em *Sair* no fim da página. Dez PINs da coordenação errados em 15 minutos bloqueiam esse PIN por 15 minutos.
 
-Para apagar uma foto ou exportar a escala em planilha: Supabase → **Table Editor** → tabela `escalas` ou `checkins` → *Export to CSV*. As fotos ficam em **Storage → checkins**.
+O PIN da coordenação também funciona em qualquer campo de PIN: edita e cancela qualquer turno a qualquer momento, e registra presença fora do horário (ex.: celular da pessoa sem bateria).
+
+Para apagar uma foto: Supabase → **SQL Editor** → `delete from public.checkin_fotos where escala_id = 'ID_DO_TURNO';` (o registro de presença continua).
 
 ## Bom saber
 
-- **Plano grátis do Supabase**: 1 GB para fotos (cada registro usa cerca de 0,3 MB) e 5 GB de tráfego por mês. O projeto **pausa depois de 1 semana sem nenhum acesso**. Se acontecer, entre no painel do Supabase e clique em *Restore*.
-- **Tudo é público para quem tiver o link**: nomes na escala e fotos no mural. Combine isso com a equipe antes de divulgar.
+- **Plano grátis do Supabase**: 500 MB de banco (cada foto usa cerca de 0,3 MB, então cabem mais de mil) e 5 GB de tráfego por mês. O projeto **pausa depois de 1 semana sem nenhum acesso**. Se acontecer, entre no painel do Supabase e clique em *Resume project*.
+- **Quem tem o link vê os nomes na escala.** Fotos, matrículas e a planilha ficam só com a coordenação.
 - O nome digitado fica guardado no aparelho para destacar "Seus próximos turnos". O link *não é você?* limpa.
 
 ## Arquivos

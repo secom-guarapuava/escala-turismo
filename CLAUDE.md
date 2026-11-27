@@ -1,13 +1,14 @@
-# Escala do Turismo — Carrossel Aviões e Chapéu Mexicano
+# Escala Brinquedos Praça 9 de Dezembro (Carrossel Aviões e Chapéu Mexicano)
 
-Site para a equipe do Turismo de Guarapuava escolher dia e horário de trabalho nos brinquedos (Carrossel e Chapéu Mexicano), ver quem está em cada turno, editar/cancelar com PIN e registrar presença com foto ("Estou no local"). Tudo em tempo real. Interface e mensagens sempre em português do Brasil.
+Site "Escala Brinquedos Praça 9 de Dezembro" (o repositório e o link continuam `escala-turismo`), para a equipe do Turismo de Guarapuava escolher dia e horário de trabalho nos brinquedos (Carrossel Aviões e Chapéu Mexicano), ver quem está em cada turno, editar/cancelar com PIN e registrar presença com foto tirada na hora (aba "No local"). A coordenação acompanha tudo em tempo real na "Visão geral", que só abre com o PIN da coordenação. Interface e mensagens sempre em português do Brasil. Público da equipe: muita gente leiga e de idade; botões grandes e texto simples.
 
 ## Onde está cada coisa
 
 | | |
 |---|---|
 | Site no ar | https://secom-guarapuava.github.io/escala-turismo/ |
-| Mural público das fotos | https://secom-guarapuava.github.io/escala-turismo/#no-local |
+| Registrar presença (aba No local) | https://secom-guarapuava.github.io/escala-turismo/#no-local |
+| Visão geral (pede o PIN da coordenação) | https://secom-guarapuava.github.io/escala-turismo/#geral |
 | Repositório | https://github.com/secom-guarapuava/escala-turismo (GitHub Pages: branch `main`, pasta `/`) |
 | Banco | Supabase, projeto `escala-turismo`, ref `ynpcvauswsfavogkrmwj`, região São Paulo, plano grátis, org "secom-guarapuava's Org" |
 | Painel do banco | https://supabase.com/dashboard/project/ynpcvauswsfavogkrmwj |
@@ -15,12 +16,12 @@ Site para a equipe do Turismo de Guarapuava escolher dia e horário de trabalho 
 ## Arquivos
 
 ```
-index.html          estrutura (3 abas: Escala, Visão geral, No local)
+index.html          estrutura (abas Escala e No local; Visão geral só aparece com o acesso da coordenação)
 style.css           visual
 app.js              lógica; duas camadas de dados com as mesmas regras:
                     apiSupabase() (online) e apiLocal() (modo teste, localStorage)
 config.js           período, dias, turnos, locais, vagas, chave do Supabase
-supabase/setup.sql  tabelas, RLS, funções RPC, bucket de fotos, tempo real
+supabase/setup.sql  tabelas, RLS, funções RPC, fotos privadas, sessões da coordenação, tempo real
 README.md           guia de configuração e uso
 ```
 
@@ -28,8 +29,11 @@ Sem build, sem dependências: HTML/CSS/JS puros + `@supabase/supabase-js@2` via 
 
 ## Regras que não podem quebrar
 
-- **Gravação só pelas funções RPC.** O site só lê `escalas` e `checkins`. Toda escrita passa por `reservar_turno`, `editar_turno`, `cancelar_turno`, `conferir_checkin` e `registrar_checkin` (SECURITY DEFINER), que conferem o PIN. Nunca crie policy de insert/update/delete para `anon` nessas tabelas.
-- `escala_pins`, `pin_tentativas` e `app_config` ficam **sem policy de propósito** (fechadas ao público). Os avisos do Supabase Advisors sobre isso e sobre "security definer executável por anon" são esperados.
+- **Gravação só pelas funções RPC.** O site só lê `escalas` e `checkins` (este só com `id`, `escala_id`, `criado_em`). Toda escrita e toda leitura sensível passam pelas funções SECURITY DEFINER (`reservar_turno`, `editar_turno`, `cancelar_turno`, `conferir_checkin`, `registrar_checkin`, `foto_presenca`, `entrar_coordenacao`, `sair_coordenacao`, `fotos_do_dia`, `lista_coordenacao`), que conferem PIN ou acesso da coordenação. Nunca crie policy de insert/update/delete para `anon`.
+- `escala_pins`, `pin_tentativas`, `app_config`, `checkin_fotos`, `sessoes_coordenacao` e `admin_tentativas` ficam **sem policy de propósito** (fechadas ao público). Os avisos do Supabase Advisors sobre isso e sobre "security definer executável por anon" são esperados.
+- **Fotos de presença são privadas.** Ficam em `checkin_fotos` (JPG em base64, já com a marca d'água), nunca no Storage e nunca na publicação de tempo real. Só a própria pessoa (PIN do turno) e a coordenação veem. O bucket antigo `checkins` do Storage fica privado e sem upload.
+- **Visão geral só para a coordenação**: `entrar_coordenacao(PIN)` devolve um acesso de 12 h (só o hash fica em `sessoes_coordenacao`). Os nomes da escala continuam visíveis a todos na aba Escala; o restrito é foto, matrícula e planilha.
+- **PIN único por pessoa**: o mesmo PIN não pode ser de duas matrículas diferentes (`escala_pins.pin_chave` = HMAC com `app_config.pin_segredo`). Nunca exponha `pin_segredo`.
 - **PIN da coordenação**: já definido; fica só como hash em `app_config`. Para trocar, o Bruno roda no SQL Editor `select public.definir_pin_admin('NUMERO');` (6 a 12 dígitos). Nunca peça esse número, nunca o coloque em arquivo nem em commit.
 - No site vai só a chave **publishable** (`sb_publishable_...`). Nunca a secret/service_role.
 - Qualquer mudança no banco: editar `supabase/setup.sql` (que precisa continuar podendo rodar de novo sem apagar dados) e aplicar no SQL Editor. Manter o arquivo igual ao que está aplicado.
@@ -38,16 +42,18 @@ Sem build, sem dependências: HTML/CSS/JS puros + `@supabase/supabase-js@2` via 
 - A matrícula fica só em `escala_pins.matricula` (tabela fechada). Nunca mova para `escalas`, que é pública.
 - Não mudar o `id` de um local em `config.js` depois que houver turnos salvos: é o que fica gravado no banco.
 - Horários são do fuso `America/Sao_Paulo`; o "agora" que vale é o do servidor (`_agora_local()`).
-- Fotos não podem ser apagadas por SQL (o Supabase bloqueia); apagar pelo painel em Storage → `checkins`.
+- Para apagar uma foto: `delete from public.checkin_fotos where escala_id = '<id do turno>';` no SQL Editor (o registro de presença continua). Fotos antigas no Storage (versão anterior) só pelo painel, em Storage → `checkins`.
 
 ## Regras de negócio (já implementadas no banco e no modo teste)
 
 - Matrícula obrigatória ao escolher turno; cada matrícula escolhe turnos em no máximo 2 dias diferentes (dois turnos no mesmo dia contam como 1 dia). A coordenação pode passar do limite ao editar.
-- PIN da pessoa: 4 números, por turno. 5 erros seguidos bloqueiam aquele turno por 10 min.
+- PIN da pessoa: 4 números; a mesma pessoa usa o mesmo PIN em todos os turnos, e outra matrícula não pode escolher um PIN já usado. 5 erros seguidos bloqueiam aquele turno por 10 min.
+- PIN da coordenação: 6 a 12 números; 10 erros em 15 min bloqueiam o PIN da coordenação por 15 min (`admin_tentativas`).
 - Horário lotado não aceita mais ninguém (trava contra reserva simultânea).
 - A mesma pessoa (nome igual, sem diferenciar maiúsculas, ou mesma matrícula) não pode ter dois turnos sobrepostos.
 - Turnos podem passar da meia-noite (fim menor que início).
-- "Estou no local" abre 60 min antes e vai até o fim do turno; uma foto por turno.
+- Registro de presença (aba No local ou botão "Estou no local") abre 60 min antes e vai até o fim do turno; um registro por turno. Ordem: PIN → câmera ao vivo do site (`getUserMedia`, sem galeria) → conferir → enviar. Se a câmera não abrir, usa a câmera do celular (`capture`) e recusa arquivo com mais de 3 min.
+- Marca d'água no canto inferior esquerdo da foto: brinquedo e cidade, data e hora (do servidor), nome e matrícula. A mesma foto não pode ser enviada duas vezes (hash).
 - Depois que o turno começa ou depois do registro de presença, só o PIN da coordenação troca ou cancela.
 
 ## Testar
@@ -67,4 +73,4 @@ Fonte do sistema, modo claro, topo azul-escuro `#12324A`, ação azul `#1D4ED8`,
 ## Estado (27/11/2026)
 
 - Período 01/12 a 23/12/2026, turnos 14h–18h e 18h–22h, 2 vagas por brinquedo em cada turno (8 pessoas por dia; 4 em 01/12). Em 01/12 só há o turno 18h–22h (`turnosPorDia` no `config.js`).
-- Matrícula obrigatória e limite de 2 dias por matrícula: `setup.sql` atualizado; precisa ser aplicado no SQL Editor antes de publicar o site novo.
+- Versão com fotos privadas, câmera ao vivo, Visão geral só da coordenação e PIN único: `setup.sql` precisa ser aplicado no SQL Editor antes de publicar o site novo.

@@ -4,7 +4,7 @@
 window.ESCALA_CONFIG = {
 
   /* Textos do topo */
-  titulo: "Escala do Turismo",
+  titulo: "Escala Brinquedos Praça 9 de Dezembro",
   subtitulo: "Carrossel Aviões e Chapéu Mexicano · Guarapuava",
 
   /* Supabase (Project Settings > API).
@@ -52,6 +52,9 @@ window.ESCALA_CONFIG = {
   /* Quantos dias diferentes cada matrícula pode escolher.
      Se mudar aqui, mude também v_max_dias no supabase/setup.sql. */
   maxDiasPorMatricula: 2,
+
+  /* Onde ficam os brinquedos (aparece na marca d'água da foto de presença) */
+  localDoEvento: "Praça 9 de Dezembro",
 
   /* Fuso de Guarapuava */
   fusoHorario: "-03:00",

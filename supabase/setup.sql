@@ -43,6 +43,11 @@ create table if not exists public.escala_pins (
 alter table public.escala_pins add column if not exists matricula text;
 create index if not exists escala_pins_matricula_idx on public.escala_pins (matricula);
 
+-- Impressão digital do PIN (HMAC com segredo do banco), para impedir que duas
+-- pessoas diferentes escolham o mesmo PIN. O PIN em si continua só como hash.
+alter table public.escala_pins add column if not exists pin_chave text;
+create index if not exists escala_pins_pin_chave_idx on public.escala_pins (pin_chave);
+
 -- Controle de tentativas erradas de PIN (5 erros = 10 min bloqueado).
 create table if not exists public.pin_tentativas (
   escala_id     uuid primary key references public.escalas(id) on delete cascade,
@@ -50,22 +55,56 @@ create table if not exists public.pin_tentativas (
   bloqueado_ate timestamptz
 );
 
--- Registro "Estou no local": uma foto por turno, horário do servidor.
+-- Registro "Estou no local": um por turno, horário do servidor.
+-- Esta tabela só diz SE e QUANDO a pessoa registrou. A foto fica em checkin_fotos.
+-- (foto_path e thumb_path são da versão antiga, que usava o Storage; ficam vazias.)
 create table if not exists public.checkins (
   id          uuid primary key default gen_random_uuid(),
   escala_id   uuid not null unique references public.escalas(id) on delete cascade,
-  foto_path   text not null,
-  thumb_path  text not null,
+  foto_path   text,
+  thumb_path  text,
   observacao  text,
   criado_em   timestamptz not null default now()
 );
 create index if not exists checkins_criado_idx on public.checkins (criado_em desc);
+alter table public.checkins alter column foto_path drop not null;
+alter table public.checkins alter column thumb_path drop not null;
+
+-- Foto de presença, guardada no próprio banco numa tabela FECHADA.
+-- Só sai pelas funções: para a própria pessoa (com o PIN) e para a coordenação.
+create table if not exists public.checkin_fotos (
+  checkin_id uuid primary key references public.checkins(id) on delete cascade,
+  escala_id  uuid not null unique references public.escalas(id) on delete cascade,
+  foto       text not null,              -- JPG em base64 (data URL), com a marca d'água
+  thumb      text not null,              -- miniatura para a galeria da coordenação
+  hash       text not null unique,       -- impede mandar a mesma foto duas vezes
+  criado_em  timestamptz not null default now()
+);
+
+-- Sessões da coordenação: entrar com o PIN da coordenação libera a Visão geral por 12 horas.
+create table if not exists public.sessoes_coordenacao (
+  token_hash text primary key,
+  criado_em  timestamptz not null default now(),
+  expira_em  timestamptz not null
+);
+
+-- Tentativas erradas do PIN da coordenação (10 erros em 15 min = 15 min bloqueado).
+create table if not exists public.admin_tentativas (
+  id            int primary key default 1 check (id = 1),
+  falhas        int not null default 0,
+  ultima_falha  timestamptz,
+  bloqueado_ate timestamptz
+);
 
 -- Configurações internas (PIN da coordenação). Ninguém lê pelo site.
 create table if not exists public.app_config (
   chave text primary key,
   valor text not null
 );
+-- Segredo usado em pin_chave (gerado uma vez; nunca mostre nem copie para o site)
+insert into public.app_config (chave, valor)
+values ('pin_segredo', encode(extensions.gen_random_bytes(32), 'hex'))
+on conflict (chave) do nothing;
 
 
 -- ---------------------------------------------------------------------
@@ -78,6 +117,9 @@ alter table public.escala_pins    enable row level security;
 alter table public.pin_tentativas enable row level security;
 alter table public.checkins       enable row level security;
 alter table public.app_config     enable row level security;
+alter table public.checkin_fotos  enable row level security;
+alter table public.sessoes_coordenacao enable row level security;
+alter table public.admin_tentativas    enable row level security;
 
 drop policy if exists "escalas_leitura_publica" on public.escalas;
 create policy "escalas_leitura_publica" on public.escalas
@@ -88,7 +130,9 @@ create policy "checkins_leitura_publica" on public.checkins
   for select to anon, authenticated using (true);
 
 revoke insert, update, delete, truncate on public.escalas, public.checkins from anon, authenticated;
+grant select on public.escalas, public.checkins to anon, authenticated;
 revoke all on public.escala_pins, public.pin_tentativas, public.app_config from anon, authenticated;
+revoke all on public.checkin_fotos, public.sessoes_coordenacao, public.admin_tentativas from anon, authenticated;
 
 
 -- ---------------------------------------------------------------------
@@ -127,18 +171,36 @@ returns text language sql immutable as $$
 $$;
 
 -- Confere o PIN. Devolve 'admin', 'dono', 'bloqueado' ou null (errado).
+-- PIN da pessoa tem 4 números; o da coordenação, de 6 a 12. Cada um tem seu limite de erros.
 create or replace function public._verificar(p_escala uuid, p_pin text)
 returns text language plpgsql
 set search_path = public, extensions as $$
 declare
   v_hash text;
   v_bloq timestamptz;
+  v_pin  text := coalesce(p_pin, '');
 begin
-  -- PIN da coordenação vale para qualquer turno
-  select valor into v_hash from app_config where chave = 'admin_pin_hash';
-  if coalesce(p_pin, '') <> '' and v_hash is not null and crypt(p_pin, v_hash) = v_hash then
-    return 'admin';
+  -- PIN da coordenação: vale para qualquer turno
+  if v_pin ~ '^[0-9]{6,12}$' then
+    select bloqueado_ate into v_bloq from admin_tentativas where id = 1;
+    if v_bloq is not null and v_bloq > now() then
+      return 'bloqueado';
+    end if;
+    select valor into v_hash from app_config where chave = 'admin_pin_hash';
+    if v_hash is not null and crypt(v_pin, v_hash) = v_hash then
+      update admin_tentativas set falhas = 0, bloqueado_ate = null where id = 1;
+      return 'admin';
+    end if;
+    insert into admin_tentativas as t (id, falhas, ultima_falha) values (1, 1, now())
+    on conflict (id) do update set
+      falhas        = case when t.ultima_falha < now() - interval '15 minutes' then 1 else t.falhas + 1 end,
+      ultima_falha  = now(),
+      bloqueado_ate = case when t.ultima_falha >= now() - interval '15 minutes' and t.falhas + 1 >= 10
+                           then now() + interval '15 minutes' else null end;
+    return null;
   end if;
+
+  if p_escala is null then return null; end if;
 
   select bloqueado_ate into v_bloq from pin_tentativas where escala_id = p_escala;
   if v_bloq is not null and v_bloq > now() then
@@ -146,7 +208,7 @@ begin
   end if;
 
   select pin_hash into v_hash from escala_pins where escala_id = p_escala;
-  if coalesce(p_pin, '') <> '' and v_hash is not null and crypt(p_pin, v_hash) = v_hash then
+  if v_pin <> '' and v_hash is not null and crypt(v_pin, v_hash) = v_hash then
     delete from pin_tentativas where escala_id = p_escala;
     return 'dono';
   end if;
@@ -158,10 +220,32 @@ begin
   return null;
 end $$;
 
+-- Impressão digital do PIN (mesmo PIN = mesma chave), sem guardar o PIN.
+create or replace function public._chave_pin(p_pin text)
+returns text language sql stable
+set search_path = public, extensions as $$
+  select encode(hmac(coalesce(p_pin, ''), (select valor from public.app_config where chave = 'pin_segredo'), 'sha256'), 'hex')
+$$;
+
+-- A sessão da coordenação (token devolvido por entrar_coordenacao) ainda vale?
+create or replace function public._coordenador(p_token text)
+returns boolean language sql stable
+set search_path = public, extensions as $$
+  select coalesce(p_token, '') <> '' and exists (
+    select 1 from public.sessoes_coordenacao
+     where token_hash = encode(digest(p_token, 'sha256'), 'hex') and expira_em > now())
+$$;
+
+create or replace function public._sessao_expirada()
+returns jsonb language sql immutable as $$
+  select jsonb_build_object('ok', false, 'codigo', 'sessao',
+    'erro', 'O acesso da coordenação expirou. Entre de novo com o PIN da coordenação.')
+$$;
+
 create or replace function public._msg_pin(p_papel text)
 returns jsonb language sql immutable as $$
   select case
-    when p_papel = 'bloqueado' then public._erro('Muitas tentativas com PIN errado. Aguarde 10 minutos ou fale com a coordenação.')
+    when p_papel = 'bloqueado' then public._erro('Muitas tentativas com PIN errado. Aguarde alguns minutos ou fale com a coordenação.')
     else public._erro('PIN incorreto.')
   end
 $$;
@@ -266,6 +350,7 @@ declare
   v_mat  text := _limpa_matricula(p_matricula);
   v_conf jsonb;
   v_id uuid;
+  v_chave text;
 begin
   if char_length(v_nome) < 3 or char_length(v_nome) > 80 then
     return _erro('Digite seu nome (pelo menos 3 letras).');
@@ -298,12 +383,21 @@ begin
   v_conf := _conflito(v_nome, v_mat, p_data, p_inicio, p_fim, null);
   if v_conf is not null then return v_conf; end if;
 
+  -- Cada pessoa tem seu PIN: o mesmo PIN não pode ser de duas matrículas diferentes.
+  -- (Fica por último de propósito: só chega aqui quem realmente vai ocupar a vaga.)
+  v_chave := _chave_pin(p_pin);
+  perform pg_advisory_xact_lock(hashtext('pin|' || v_chave));
+  if exists (select 1 from escala_pins where pin_chave = v_chave and matricula is distinct from v_mat) then
+    return jsonb_build_object('ok', false, 'codigo', 'pin_repetido',
+      'erro', 'Esse PIN já é usado por outra pessoa. Escolha outros 4 números.');
+  end if;
+
   insert into escalas (data, local, hora_inicio, hora_fim, nome)
   values (p_data, btrim(p_local), p_inicio, p_fim, v_nome)
   returning id into v_id;
 
-  insert into escala_pins (escala_id, pin_hash, matricula)
-  values (v_id, crypt(p_pin, gen_salt('bf')), v_mat);
+  insert into escala_pins (escala_id, pin_hash, matricula, pin_chave)
+  values (v_id, crypt(p_pin, gen_salt('bf')), v_mat, v_chave);
 
   return jsonb_build_object('ok', true, 'id', v_id);
 end $$;
@@ -407,33 +501,38 @@ begin
   return jsonb_build_object('ok', true);
 end $$;
 
--- Antes de enviar a foto: confere PIN e se o registro está aberto
+-- Antes de abrir a câmera: confere o PIN e se o registro está aberto.
+-- Devolve nome, local, matrícula e a hora do servidor para a marca d'água da foto.
 create or replace function public.conferir_checkin(p_id uuid, p_pin text)
 returns jsonb language plpgsql security definer
 set search_path = public, extensions as $$
 declare
+  v       escalas%rowtype;
   v_papel text;
-  v_err jsonb;
+  v_err   jsonb;
 begin
-  if not exists (select 1 from escalas where id = p_id) then
-    return _erro('Esse turno não existe mais.');
-  end if;
+  select * into v from escalas where id = p_id;
+  if not found then return _erro('Esse turno não existe mais.'); end if;
   v_papel := _verificar(p_id, p_pin);
   if v_papel is null or v_papel = 'bloqueado' then return _msg_pin(v_papel); end if;
   v_err := _checa_checkin(p_id, v_papel);
   if v_err is not null then return v_err; end if;
-  return jsonb_build_object('ok', true, 'papel', v_papel);
+  return jsonb_build_object('ok', true, 'papel', v_papel, 'nome', v.nome, 'local', v.local,
+    'matricula', (select matricula from escala_pins where escala_id = p_id),
+    'agora', floor(extract(epoch from now()) * 1000)::bigint);
 end $$;
 
--- Registrar presença (depois que a foto subiu)
-create or replace function public.registrar_checkin(
-  p_id uuid, p_pin text, p_foto text, p_thumb text, p_obs text default null)
+-- Registrar presença com a foto tirada na hora (JPG em base64, já com a marca d'água).
+-- A versão antiga (com caminho de arquivo no Storage) é removida.
+drop function if exists public.registrar_checkin(uuid, text, text, text, text);
+create or replace function public.registrar_checkin(p_id uuid, p_pin text, p_foto text, p_thumb text)
 returns jsonb language plpgsql security definer
 set search_path = public, extensions as $$
 declare
   v_papel text;
-  v_err jsonb;
-  v_id uuid;
+  v_err   jsonb;
+  v_id    uuid;
+  v_hash  text;
 begin
   if not exists (select 1 from escalas where id = p_id) then
     return _erro('Esse turno não existe mais.');
@@ -443,18 +542,113 @@ begin
   v_err := _checa_checkin(p_id, v_papel);
   if v_err is not null then return v_err; end if;
 
-  if coalesce(p_foto, '')  !~ ('^' || p_id::text || '/[0-9]+\.jpg$')
-  or coalesce(p_thumb, '') !~ ('^' || p_id::text || '/[0-9]+-mini\.jpg$') then
-    return _erro('Foto inválida. Tente de novo.');
+  -- só JPG (começa com /9j/ em base64), foto até ~1,4 MB e miniatura até ~220 KB
+  if left(coalesce(p_foto, ''), 27) <> 'data:image/jpeg;base64,/9j/'
+     or char_length(p_foto) > 2000000 or p_foto !~ '^data:image/jpeg;base64,[A-Za-z0-9+/]+=*$'
+     or left(coalesce(p_thumb, ''), 27) <> 'data:image/jpeg;base64,/9j/'
+     or char_length(p_thumb) > 300000 or p_thumb !~ '^data:image/jpeg;base64,[A-Za-z0-9+/]+=*$' then
+    return _erro('Foto inválida. Tire a foto de novo.');
   end if;
 
-  insert into checkins (escala_id, foto_path, thumb_path, observacao)
-  values (p_id, p_foto, p_thumb, nullif(left(btrim(coalesce(p_obs, '')), 200), ''))
+  v_hash := encode(digest(p_foto, 'sha256'), 'hex');
+  if exists (select 1 from checkin_fotos where hash = v_hash) then
+    return _erro('Essa foto já foi enviada antes. Tire uma foto nova, agora.');
+  end if;
+
+  insert into checkins (escala_id) values (p_id)
   on conflict (escala_id) do nothing
   returning id into v_id;
-
   if v_id is null then return _erro('A presença deste turno já foi registrada.'); end if;
-  return jsonb_build_object('ok', true, 'id', v_id);
+
+  insert into checkin_fotos (checkin_id, escala_id, foto, thumb, hash)
+  values (v_id, p_id, p_foto, p_thumb, v_hash);
+
+  return jsonb_build_object('ok', true, 'id', v_id, 'criado_em', now());
+end $$;
+
+-- Ver a foto de presença: só a própria pessoa (PIN do turno) ou a coordenação (PIN ou acesso).
+create or replace function public.foto_presenca(p_escala uuid, p_pin text default null,
+                                                p_token text default null, p_miniatura boolean default false)
+returns jsonb language plpgsql security definer
+set search_path = public, extensions as $$
+declare
+  v_papel text;
+  v_f     checkin_fotos%rowtype;
+begin
+  if not exists (select 1 from escalas where id = p_escala) then
+    return _erro('Esse turno não existe mais.');
+  end if;
+  if not _coordenador(p_token) then
+    if coalesce(p_pin, '') = '' then
+      return case when coalesce(p_token, '') <> '' then _sessao_expirada() else _erro('Digite o PIN.') end;
+    end if;
+    v_papel := _verificar(p_escala, p_pin);
+    if v_papel is null or v_papel = 'bloqueado' then return _msg_pin(v_papel); end if;
+  end if;
+  select * into v_f from checkin_fotos where escala_id = p_escala;
+  if not found then return _erro('Esse turno não tem foto de presença.'); end if;
+  return jsonb_build_object('ok', true, 'criado_em', v_f.criado_em,
+    'foto', case when p_miniatura then v_f.thumb else v_f.foto end);
+end $$;
+
+-- Coordenação: entrar com o PIN da coordenação. Devolve um acesso que vale 12 horas.
+create or replace function public.entrar_coordenacao(p_pin text)
+returns jsonb language plpgsql security definer
+set search_path = public, extensions as $$
+declare
+  v_papel  text;
+  v_token  text;
+  v_expira timestamptz := now() + interval '12 hours';
+begin
+  if coalesce(p_pin, '') !~ '^[0-9]{6,12}$' then
+    return _erro('PIN da coordenação incorreto.');
+  end if;
+  v_papel := _verificar(null, p_pin);
+  if v_papel = 'bloqueado' then return _msg_pin(v_papel); end if;
+  if v_papel is distinct from 'admin' then return _erro('PIN da coordenação incorreto.'); end if;
+  delete from sessoes_coordenacao where expira_em < now();
+  v_token := encode(gen_random_bytes(24), 'hex');
+  insert into sessoes_coordenacao (token_hash, expira_em)
+  values (encode(digest(v_token, 'sha256'), 'hex'), v_expira);
+  return jsonb_build_object('ok', true, 'token', v_token, 'expira_em', v_expira);
+end $$;
+
+create or replace function public.sair_coordenacao(p_token text)
+returns jsonb language sql security definer
+set search_path = public, extensions as $$
+  with x as (delete from public.sessoes_coordenacao
+              where token_hash = encode(digest(coalesce(p_token, ''), 'sha256'), 'hex') returning 1)
+  select jsonb_build_object('ok', true)
+$$;
+
+-- Coordenação: miniaturas das fotos de presença de um dia.
+create or replace function public.fotos_do_dia(p_token text, p_data date)
+returns jsonb language plpgsql security definer
+set search_path = public, extensions as $$
+begin
+  if not _coordenador(p_token) then return _sessao_expirada(); end if;
+  return jsonb_build_object('ok', true, 'itens', coalesce((
+    select jsonb_agg(jsonb_build_object('escala_id', f.escala_id, 'thumb', f.thumb, 'criado_em', f.criado_em)
+                     order by f.criado_em desc)
+      from checkin_fotos f join escalas e on e.id = f.escala_id
+     where e.data = p_data), '[]'::jsonb));
+end $$;
+
+-- Coordenação: lista completa com matrícula e horário da presença (para a planilha).
+create or replace function public.lista_coordenacao(p_token text)
+returns jsonb language plpgsql security definer
+set search_path = public, extensions as $$
+begin
+  if not _coordenador(p_token) then return _sessao_expirada(); end if;
+  return jsonb_build_object('ok', true, 'linhas', coalesce((
+    select jsonb_agg(jsonb_build_object(
+             'id', e.id, 'data', e.data, 'local', e.local,
+             'inicio', to_char(e.hora_inicio, 'HH24:MI'), 'fim', to_char(e.hora_fim, 'HH24:MI'),
+             'nome', e.nome, 'matricula', p.matricula, 'presenca_em', c.criado_em)
+           order by e.data, e.hora_inicio, e.local, e.criado_em)
+      from escalas e
+      left join escala_pins p on p.escala_id = e.id
+      left join checkins c on c.escala_id = e.id), '[]'::jsonb));
 end $$;
 
 -- Definir/trocar o PIN da coordenação (só pelo SQL Editor)
@@ -485,6 +679,7 @@ alter function public._msg_pin(text)                               set search_pa
 alter function public._tem_vaga(date, text, time, time, int, uuid) set search_path = public;
 alter function public._conflito(text, text, date, time, time, uuid) set search_path = public;
 alter function public._checa_checkin(uuid, text)                   set search_path = public;
+alter function public._sessao_expirada()                           set search_path = public;
 
 revoke all on function public._faixa(date, time, time)                         from public, anon, authenticated;
 revoke all on function public._agora_local()                                   from public, anon, authenticated;
@@ -497,36 +692,42 @@ revoke all on function public._msg_pin(text)                                   f
 revoke all on function public._tem_vaga(date, text, time, time, int, uuid)     from public, anon, authenticated;
 revoke all on function public._conflito(text, text, date, time, time, uuid)    from public, anon, authenticated;
 revoke all on function public._checa_checkin(uuid, text)                       from public, anon, authenticated;
+revoke all on function public._coordenador(text)                               from public, anon, authenticated;
+revoke all on function public._chave_pin(text)                                 from public, anon, authenticated;
+revoke all on function public._sessao_expirada()                               from public, anon, authenticated;
 revoke all on function public.definir_pin_admin(text)                          from public, anon, authenticated;
 
 revoke all on function public.reservar_turno(date, text, time, time, text, text, text, int)  from public;
 revoke all on function public.editar_turno(uuid, text, date, text, time, time, text, int)    from public;
 revoke all on function public.cancelar_turno(uuid, text)                                     from public;
 revoke all on function public.conferir_checkin(uuid, text)                                   from public;
-revoke all on function public.registrar_checkin(uuid, text, text, text, text)                from public;
+revoke all on function public.registrar_checkin(uuid, text, text, text)                      from public;
+revoke all on function public.foto_presenca(uuid, text, text, boolean)                        from public;
+revoke all on function public.entrar_coordenacao(text)                                         from public;
+revoke all on function public.sair_coordenacao(text)                                           from public;
+revoke all on function public.fotos_do_dia(text, date)                                         from public;
+revoke all on function public.lista_coordenacao(text)                                          from public;
 
 grant execute on function public.reservar_turno(date, text, time, time, text, text, text, int) to anon, authenticated;
 grant execute on function public.editar_turno(uuid, text, date, text, time, time, text, int) to anon, authenticated;
 grant execute on function public.cancelar_turno(uuid, text)                                  to anon, authenticated;
 grant execute on function public.conferir_checkin(uuid, text)                                to anon, authenticated;
-grant execute on function public.registrar_checkin(uuid, text, text, text, text)             to anon, authenticated;
+grant execute on function public.registrar_checkin(uuid, text, text, text)                   to anon, authenticated;
+grant execute on function public.foto_presenca(uuid, text, text, boolean)                     to anon, authenticated;
+grant execute on function public.entrar_coordenacao(text)                                      to anon, authenticated;
+grant execute on function public.sair_coordenacao(text)                                        to anon, authenticated;
+grant execute on function public.fotos_do_dia(text, date)                                      to anon, authenticated;
+grant execute on function public.lista_coordenacao(text)                                       to anon, authenticated;
 
 
 -- ---------------------------------------------------------------------
---  6. Fotos (Storage): pasta pública "checkins", só JPG até 3 MB
+--  6. Storage: a versão antiga guardava as fotos num bucket público.
+--     Agora as fotos ficam no banco (checkin_fotos). O bucket antigo, se
+--     existir, fica FECHADO e o site não envia mais nada para lá.
 -- ---------------------------------------------------------------------
 
-insert into storage.buckets (id, name, public, file_size_limit, allowed_mime_types)
-values ('checkins', 'checkins', true, 3145728, array['image/jpeg'])
-on conflict (id) do update
-  set public = true,
-      file_size_limit = excluded.file_size_limit,
-      allowed_mime_types = excluded.allowed_mime_types;
-
+update storage.buckets set public = false where id = 'checkins';
 drop policy if exists "checkins_envio_fotos" on storage.objects;
-create policy "checkins_envio_fotos" on storage.objects
-  for insert to anon, authenticated
-  with check (bucket_id = 'checkins');
 
 
 -- ---------------------------------------------------------------------

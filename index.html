@@ -3,8 +3,8 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-  <title>Escala do Turismo</title>
-  <meta name="description" content="Escala de trabalho do Carrossel Aviões e do Chapéu Mexicano: escolha seu horário e registre presença.">
+  <title>Escala Brinquedos Praça 9 de Dezembro</title>
+  <meta name="description" content="Escala de trabalho dos brinquedos da Praça 9 de Dezembro (Carrossel Aviões e Chapéu Mexicano): escolha seu horário e registre presença.">
   <meta name="theme-color" content="#12324A">
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%2312324A'/%3E%3Crect x='14' y='18' width='36' height='32' rx='5' fill='none' stroke='white' stroke-width='4'/%3E%3Cpath d='M14 28h36M24 12v10M40 12v10' stroke='white' stroke-width='4' stroke-linecap='round'/%3E%3Ccircle cx='32' cy='39' r='4' fill='%23F59E0B'/%3E%3C/svg%3E">
   <link rel="stylesheet" href="style.css">
@@ -14,15 +14,15 @@
   <header class="topo">
     <div class="topo-in">
       <div class="topo-txt">
-        <h1 id="titulo">Escala do Turismo</h1>
+        <h1 id="titulo">Escala Brinquedos Praça 9 de Dezembro</h1>
         <p id="subtitulo" class="topo-sub"></p>
       </div>
       <span id="conexao" class="conexao" role="status" aria-live="polite"></span>
     </div>
     <nav class="abas" role="tablist" aria-label="Seções">
       <button type="button" role="tab" id="tab-escala" data-aba="escala" aria-controls="aba-escala" aria-selected="true">Escala</button>
-      <button type="button" role="tab" id="tab-geral" data-aba="geral" aria-controls="aba-geral" aria-selected="false">Visão geral</button>
-      <button type="button" role="tab" id="tab-mural" data-aba="mural" aria-controls="aba-mural" aria-selected="false">No local <span id="mural-cont" class="aba-cont"></span></button>
+      <button type="button" role="tab" id="tab-presenca" data-aba="presenca" aria-controls="aba-presenca" aria-selected="false">No local <span id="presenca-cont" class="aba-cont"></span></button>
+      <button type="button" role="tab" id="tab-geral" data-aba="geral" aria-controls="aba-geral" aria-selected="false" hidden>Visão geral</button>
     </nav>
   </header>
 
@@ -47,27 +47,43 @@
       </p>
     </section>
 
-    <!-- VISÃO GERAL -->
+    <!-- NO LOCAL: registrar presença com foto tirada na hora -->
+    <section id="aba-presenca" class="aba" role="tabpanel" aria-labelledby="tab-presenca" hidden>
+      <div id="presenca"></div>
+    </section>
+
+    <!-- VISÃO GERAL: só para a coordenação (entra com o PIN da coordenação) -->
     <section id="aba-geral" class="aba" role="tabpanel" aria-labelledby="tab-geral" hidden>
+      <div class="coord-cab">
+        <div>
+          <h2>Visão geral</h2>
+          <p>Acompanhamento da coordenação, em tempo real.</p>
+        </div>
+        <div class="coord-acoes">
+          <button type="button" class="btn btn-sec btn-sm" data-csv>Baixar planilha</button>
+          <button type="button" class="btn btn-sec btn-sm" id="btn-imprimir">Imprimir</button>
+        </div>
+      </div>
+      <div id="geral-resumo" class="geral-resumo"></div>
+      <section class="fotos-coord" aria-labelledby="fotos-titulo">
+        <div class="fotos-cab">
+          <h3 id="fotos-titulo">Fotos de presença</h3>
+          <label class="fotos-dia"><span class="sr">Dia das fotos</span><select id="fotos-dia"></select></label>
+        </div>
+        <div id="fotos-grade" class="fotos-grade"></div>
+      </section>
       <div class="geral-barra">
         <label class="busca">
           <span class="sr">Buscar pessoa</span>
           <input id="busca" type="search" placeholder="Buscar pessoa…" autocomplete="off">
         </label>
-        <button type="button" class="btn btn-sec" id="btn-imprimir">Imprimir</button>
       </div>
-      <div id="geral-resumo" class="geral-resumo"></div>
       <div class="tabela-wrap"><table id="tabela" class="tabela"></table></div>
     </section>
 
-    <!-- MURAL PÚBLICO -->
-    <section id="aba-mural" class="aba" role="tabpanel" aria-labelledby="tab-mural" hidden>
-      <p class="mural-intro">Registros de presença enviados pela equipe, com foto e horário do servidor.</p>
-      <div id="mural-filtros" class="filtros" role="group" aria-label="Filtrar por local"></div>
-      <div id="mural" class="mural"></div>
-    </section>
-
   </main>
+
+  <footer id="rodape" class="rodape"></footer>
 
   <dialog id="modal" class="modal" aria-labelledby="modal-titulo">
     <div id="modal-corpo"></div>
