@@ -31,6 +31,12 @@
   const normaliza = (s) => String(s || '').normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase().trim().replace(/\s+/g, ' ');
   const limpaNome = (s) => String(s || '').trim().replace(/\s+/g, ' ');
   const limpaMatricula = (s) => String(s || '').replace(/[^0-9A-Za-z]/g, '').toUpperCase();
+  // Quem não tem matrícula da Prefeitura (SURG) usa a matrícula padrão SURG; o PIN separa as pessoas.
+  const MATRICULA_SURG = 'SURG';
+  // Matrícula válida: só números (3 a 20) ou exatamente a palavra SURG.
+  const matriculaValida = (m) => m === MATRICULA_SURG || /^[0-9]{3,20}$/.test(m);
+  const MSG_MATRICULA = 'Digite só os números da sua matrícula. Quem é da SURG digita SURG.';
+  const nomeCmp = (s) => limpaNome(s).toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
 
   /* ---------------- localização (GPS) ---------------- */
   function distanciaM(lat1, lng1, lat2, lng2) {
@@ -216,18 +222,21 @@
     const avisar = () => ouvintes.forEach((f) => f());
     window.addEventListener('storage', (e) => { if (e.key === K) avisar(); });
 
-    function conflito(db, nome, mat, d, i, f, ignorar) {
+    // identidade da pessoa de um turno (igual a _identidade no banco)
+    const identDe = (mat, pin) => (mat === MATRICULA_SURG ? 'SURG#' + (pin || '?') : mat || null);
+    const identTurno = (db, id) => identDe(db.mats[id], db.pins[id]);
+    function conflito(db, nome, ident, d, i, f, ignorar) {
       const fx = faixa(d, i, f);
       const e = db.escalas.find((x) => x.id !== ignorar
-        && (x.nome.toLowerCase() === nome.toLowerCase() || (mat && db.mats[x.id] === mat))
+        && (x.nome.toLowerCase() === nome.toLowerCase() || (ident && identTurno(db, x.id) === ident))
         && sobrepoe(faixa(x.data, x.hora_inicio, x.hora_fim), fx));
       return e ? { ok: false, codigo: 'conflito', erro: `${e.nome} já está escalado(a) nesse horário.`, nome: e.nome, local: e.local, data: e.data, inicio: hm(e.hora_inicio), fim: hm(e.hora_fim) } : null;
     }
-    function limiteDias(db, mat, d, ignorar) {
-      if (!mat) return null;
-      const dias = [...new Set(db.escalas.filter((x) => x.id !== ignorar && db.mats[x.id] === mat).map((x) => x.data))].sort();
+    function limiteDias(db, ident, d, ignorar) {
+      if (!ident) return null;
+      const dias = [...new Set(db.escalas.filter((x) => x.id !== ignorar && identTurno(db, x.id) === ident).map((x) => x.data))].sort();
       if (dias.includes(d) || dias.length < MAX_DIAS) return null;
-      return { ok: false, codigo: 'limite_dias', erro: `Essa matrícula já tem turnos em ${dias.length} dias (${dias.map(ddmm).join(', ')}). O limite é de ${MAX_DIAS} dias por pessoa. Para escolher outro dia, cancele ou troque um dos seus turnos.` };
+      return { ok: false, codigo: 'limite_dias', erro: `Você já tem turnos em ${dias.length} dias (${dias.map(ddmm).join(', ')}). O limite é de ${MAX_DIAS} dias por pessoa. Para escolher outro dia, cancele ou troque um dos seus turnos.` };
     }
     const ocupadas = (db, d, l, i, f, ign) => db.escalas.filter((x) => x.id !== ign && x.data === d && x.local === l && hm(x.hora_inicio) === i && hm(x.hora_fim) === f).length;
     function validaSlot(p) {
@@ -260,13 +269,17 @@
         const db = ler();
         const v = validaSlot(p); if (v) return v;
         const mat = limpaMatricula(p.matricula);
-        if (mat.length < 3 || mat.length > 20) return err('Digite o número da sua matrícula.');
+        if (!matriculaValida(mat)) return err(MSG_MATRICULA);
         if (!/^\d{4}$/.test(p.pin || '')) return err('O PIN precisa ter exatamente 4 números.');
         if (faixa(p.data, p.inicio, p.fim)[1] <= Date.now()) return err('Esse horário já terminou.');
         if (ocupadas(db, p.data, p.local, p.inicio, p.fim) >= (p.vagas || 1)) return err('Esse horário acabou de ser preenchido por outra pessoa. Escolha outro.');
-        const lim = limiteDias(db, mat, p.data); if (lim) return lim;
+        const ident = identDe(mat, p.pin);
+        const lim = limiteDias(db, ident, p.data); if (lim) return lim;
         const nome = limpaNome(p.nome);
-        const c = conflito(db, nome, mat, p.data, p.inicio, p.fim); if (c) return c;
+        const c = conflito(db, nome, ident, p.data, p.inicio, p.fim); if (c) return c;
+        if (mat === MATRICULA_SURG && db.escalas.some((x) => db.mats[x.id] === MATRICULA_SURG && db.pins[x.id] === p.pin && nomeCmp(x.nome) !== nomeCmp(nome))) {
+          return { ok: false, codigo: 'pin_repetido', erro: 'Esse PIN já está em uso com outro nome. Se o PIN é seu, escreva o nome igual ao das suas outras inscrições. Se não é, escolha outros 4 números.' };
+        }
         if (Object.keys(db.pins).some((k) => db.pins[k] === p.pin && db.mats[k] !== mat)) {
           return { ok: false, codigo: 'pin_repetido', erro: 'Esse PIN já é usado por outra pessoa. Escolha outros 4 números.' };
         }
@@ -287,10 +300,10 @@
           if (pp !== 'admin' && faixa(e.data, e.hora_inicio, e.hora_fim)[0] - PRAZO_TROCA <= Date.now()) return err(msgPrazo('trocar'));
           if (pp !== 'admin' && faixa(p.data, p.inicio, p.fim)[1] <= Date.now()) return err('O novo horário já terminou.');
           if (ocupadas(db, p.data, p.local, p.inicio, p.fim, id) >= (p.vagas || 1)) return err('Esse horário já está preenchido. Escolha outro.');
-          if (pp !== 'admin') { const lim = limiteDias(db, db.mats[id], p.data, id); if (lim) return lim; }
+          if (pp !== 'admin') { const lim = limiteDias(db, identTurno(db, id), p.data, id); if (lim) return lim; }
         }
         const nome = limpaNome(p.nome);
-        const c = conflito(db, nome, db.mats[id], p.data, p.inicio, p.fim, id); if (c) return c;
+        const c = conflito(db, nome, identTurno(db, id), p.data, p.inicio, p.fim, id); if (c) return c;
         Object.assign(e, { data: p.data, local: p.local, hora_inicio: p.inicio, hora_fim: p.fim, nome, atualizado_em: new Date().toISOString() });
         return salvar(db) || { ok: true, id, papel: pp };
       },
@@ -833,9 +846,10 @@
           <input name="nome" autocomplete="name" required minlength="3" maxlength="80" placeholder="Nome e sobrenome" value="${esc(S.meuNome)}">
         </label>
         <label class="campo">Número de matrícula
-          <input name="matricula" autocomplete="off" required maxlength="24" placeholder="Sua matrícula na Prefeitura" value="${esc(S.minhaMatricula)}">
-          <small>Cada matrícula pode escolher turnos em até ${MAX_DIAS} dia${MAX_DIAS > 1 ? 's' : ''} da escala.</small>
+          <input name="matricula" autocomplete="off" autocapitalize="characters" required maxlength="24" placeholder="Só os números da matrícula" value="${esc(S.minhaMatricula)}">
+          <small>Só os números. Quem é da SURG (sem matrícula da Prefeitura) digita <strong>SURG</strong>. Cada pessoa pode escolher turnos em até ${MAX_DIAS} dia${MAX_DIAS > 1 ? 's' : ''}.</small>
         </label>
+        <p class="ajuda aviso-surg"${S.minhaMatricula === MATRICULA_SURG ? '' : ' hidden'}>SURG: use sempre o mesmo PIN e o mesmo nome. É o PIN que identifica você.</p>
         <label class="campo campo-pin">Crie um PIN de 4 números
           <input name="pin" type="text" inputmode="numeric" pattern="[0-9]{4}" autocomplete="off" required placeholder="0000">
         </label>
@@ -848,13 +862,15 @@
       </form>`, (el) => {
       const form = el.querySelector('form');
       form.pin.addEventListener('input', () => { form.pin.value = form.pin.value.replace(/\D/g, '').slice(0, 4); });
+      const avisoSurg = el.querySelector('.aviso-surg');
+      form.matricula.addEventListener('input', () => { avisoSurg.hidden = limpaMatricula(form.matricula.value) !== MATRICULA_SURG; });
       form.addEventListener('submit', async (ev) => {
         ev.preventDefault();
         const nome = limpaNome(form.nome.value);
         const pin = form.pin.value.trim();
         const matricula = limpaMatricula(form.matricula.value);
         if (nome.length < 3) return erroNoForm(form, 'Digite seu nome (pelo menos 3 letras).');
-        if (matricula.length < 3 || matricula.length > 20) return erroNoForm(form, 'Digite o número da sua matrícula.');
+        if (!matriculaValida(matricula)) return erroNoForm(form, MSG_MATRICULA);
         if (!/^\d{4}$/.test(pin)) return erroNoForm(form, 'O PIN precisa ter exatamente 4 números.');
         erroNoForm(form, '');
         const btn = form.querySelector('[type=submit]');

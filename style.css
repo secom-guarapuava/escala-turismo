@@ -383,6 +383,7 @@ img { max-width: 100%; display: block; }
   background: #fff; font-weight: 400; font-size: 1rem;
 }
 .campo input:focus, .campo select:focus { border-color: var(--acao); outline: 2px solid #BFDBFE; outline-offset: 0; }
+.aviso-surg { margin: -.35rem 0 .75rem; padding: .5rem .7rem; border-radius: 10px; background: var(--amb-bg); color: var(--amb); font-weight: 600; }
 .campo-pin input { letter-spacing: .4em; font-size: 1.25rem; font-variant-numeric: tabular-nums; max-width: 12rem; }
 .campo small { font-weight: 400; color: var(--suave); }
 .linha-2 { display: grid; grid-template-columns: 1fr 1fr; gap: .75rem; }

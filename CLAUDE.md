@@ -40,7 +40,7 @@ Sem build, sem dependências: HTML/CSS/JS puros + `@supabase/supabase-js@2` via 
 - No site vai só a chave **publishable** (`sb_publishable_...`). Nunca a secret/service_role.
 - Qualquer mudança no banco: editar `supabase/setup.sql` (que precisa continuar podendo rodar de novo sem apagar dados) e aplicar no SQL Editor. Manter o arquivo igual ao que está aplicado.
 - `checkinAntecedenciaMin` no `config.js` tem que bater com `v_antecedencia` em `_checa_checkin` no `setup.sql` (hoje: 60 min).
-- `maxDiasPorMatricula` no `config.js` tem que bater com `v_max_dias` em `_limite_dias` no `setup.sql` (hoje: 2).
+- `maxDiasPorMatricula` no `config.js` tem que bater com `v_max_dias` em `_limite_dias` no `setup.sql` (hoje: 4).
 - `trocaAntecedenciaHoras` no `config.js` tem que bater com `_prazo_troca()` no `setup.sql` (hoje: 24 h).
 - A matrícula fica só em `escala_pins.matricula` (tabela fechada). Nunca mova para `escalas`, que é pública.
 - Não mudar o `id` de um local em `config.js` depois que houver turnos salvos: é o que fica gravado no banco.
@@ -49,7 +49,9 @@ Sem build, sem dependências: HTML/CSS/JS puros + `@supabase/supabase-js@2` via 
 
 ## Regras de negócio (já implementadas no banco e no modo teste)
 
-- Matrícula obrigatória ao escolher turno; cada matrícula escolhe turnos em no máximo 2 dias diferentes (dois turnos no mesmo dia contam como 1 dia). A coordenação pode passar do limite ao editar.
+- Matrícula obrigatória ao escolher turno; cada pessoa escolhe turnos em no máximo 4 dias diferentes (dois turnos no mesmo dia contam como 1 dia). A coordenação pode passar do limite ao editar.
+- **Matrícula**: só números (3 a 20; pontos, traços e espaços são ignorados). Única exceção: a palavra `SURG`, para quem é da SURG (sem matrícula da Prefeitura). Regra no banco (`reservar_turno`) e no site (`matriculaValida`).
+- **SURG**: todos usam a matrícula padrão `SURG`, digitada no próprio campo. A pessoa é identificada por `_identidade(matricula, pin_chave)`: servidor = matrícula; SURG = `SURG#` + chave do PIN. Limite de dias, conflito de horário e PIN único usam essa identidade, então duas pessoas da SURG podem estar no mesmo horário. Mesmo PIN SURG com nome diferente (sem acento/maiúsculas) é recusado. Nada disso altera dados já gravados.
 - PIN da pessoa: 4 números; a mesma pessoa usa o mesmo PIN em todos os turnos, e outra matrícula não pode escolher um PIN já usado. 5 erros seguidos bloqueiam aquele turno por 10 min.
 - PIN da coordenação: 6 a 12 números; 10 erros em 15 min bloqueiam o PIN da coordenação por 15 min (`admin_tentativas`).
 - Horário lotado não aceita mais ninguém (trava contra reserva simultânea).
@@ -77,5 +79,5 @@ Fonte do sistema, modo claro, topo azul-escuro `#12324A`, ação azul `#1D4ED8`,
 
 ## Estado (27/11/2026)
 
-- Período 01/12 a 23/12/2026, turnos 14h–18h e 18h–22h, 2 vagas por brinquedo em cada turno (8 pessoas por dia; 4 em 01/12). Em 01/12 só há o turno 18h–22h (`turnosPorDia` no `config.js`).
+- Período 01/12 a 23/12/2026, turnos 14h–18h e 18h–22h, 4 vagas por brinquedo em cada turno (16 pessoas por dia; 8 em 01/12). Em 01/12 só há o turno 18h–22h (`turnosPorDia` no `config.js`).
 - Versão com fotos privadas, câmera ao vivo, Visão geral só da coordenação e PIN único: `setup.sql` precisa ser aplicado no SQL Editor antes de publicar o site novo.

@@ -41,8 +41,8 @@ window.ESCALA_CONFIG = {
      - vagas: quantas pessoas por horário nesse local
      - turnos: opcional; se colocar, substitui os horários padrão só nesse local */
   locais: [
-    { id: "carrossel",       nome: "Carrossel Aviões", cor: "#C2410C", vagas: 2, icone: "carrossel" },
-    { id: "chapeu-mexicano", nome: "Chapéu Mexicano",  cor: "#0F766E", vagas: 2, icone: "chapeu" },
+    { id: "carrossel",       nome: "Carrossel Aviões", cor: "#C2410C", vagas: 4, icone: "carrossel" },
+    { id: "chapeu-mexicano", nome: "Chapéu Mexicano",  cor: "#0F766E", vagas: 4, icone: "chapeu" },
   ],
 
   /* "Estou no local" libera quantos minutos antes do turno começar.
@@ -55,7 +55,7 @@ window.ESCALA_CONFIG = {
 
   /* Quantos dias diferentes cada matrícula pode escolher.
      Se mudar aqui, mude também v_max_dias no supabase/setup.sql. */
-  maxDiasPorMatricula: 2,
+  maxDiasPorMatricula: 4,
 
   /* Onde ficam os brinquedos. Na foto de presença, o site compara a localização
      do celular (GPS) com este ponto e escreve na marca d'água se a pessoa está

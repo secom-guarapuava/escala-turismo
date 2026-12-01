@@ -265,9 +265,26 @@ returns boolean language sql stable as $$
     and id is distinct from p_ignorar
 $$;
 
--- A mesma pessoa (mesmo nome ou mesma matrícula) já está em outro lugar no mesmo horário?
+-- Quem é a pessoa por trás de um turno.
+-- Servidor da Prefeitura: a própria matrícula.
+-- Pessoal da SURG (não tem matrícula da Prefeitura): todos usam a matrícula padrão SURG,
+-- e o PIN, que é único por pessoa, separa uma pessoa da outra.
+create or replace function public._identidade(p_matricula text, p_pin_chave text)
+returns text language sql immutable as $$
+  select case when p_matricula = 'SURG' then 'SURG#' || coalesce(p_pin_chave, '?') else p_matricula end
+$$;
+
+-- Nome sem acento, minúsculo e sem espaços sobrando (para comparar nomes)
+create or replace function public._nome_cmp(p text)
+returns text language sql immutable as $$
+  select translate(lower(btrim(regexp_replace(coalesce(p, ''), '\s+', ' ', 'g'))),
+                   'áàâãäéèêëíìîïóòôõöúùûüç', 'aaaaaeeeeiiiiooooouuuuc')
+$$;
+
+-- A mesma pessoa (mesmo nome ou mesma identidade) já está em outro lugar no mesmo horário?
 drop function if exists public._conflito(text, date, time, time, uuid);
-create or replace function public._conflito(p_nome text, p_matricula text, p_data date, p_ini time, p_fim time,
+drop function if exists public._conflito(text, text, date, time, time, uuid);
+create or replace function public._conflito(p_nome text, p_ident text, p_data date, p_ini time, p_fim time,
                                             p_ignorar uuid)
 returns jsonb language sql stable as $$
   select jsonb_build_object(
@@ -278,31 +295,33 @@ returns jsonb language sql stable as $$
            'inicio', to_char(e.hora_inicio, 'HH24:MI'), 'fim', to_char(e.hora_fim, 'HH24:MI'))
   from public.escalas e
   left join public.escala_pins p on p.escala_id = e.id
-  where (lower(e.nome) = lower(p_nome) or (p_matricula is not null and p.matricula = p_matricula))
+  where (lower(e.nome) = lower(p_nome)
+         or (p_ident is not null and public._identidade(p.matricula, p.pin_chave) = p_ident))
     and e.id is distinct from p_ignorar
     and e.data between p_data - 1 and p_data + 1
     and public._faixa(e.data, e.hora_inicio, e.hora_fim) && public._faixa(p_data, p_ini, p_fim)
   limit 1
 $$;
 
--- A matrícula já escolheu o máximo de dias? Devolve null (pode) ou o erro.
+-- A pessoa já escolheu o máximo de dias? Devolve null (pode) ou o erro.
 -- Outro turno num dia que a pessoa já tem não conta como dia novo.
-create or replace function public._limite_dias(p_matricula text, p_data date, p_ignorar uuid)
+drop function if exists public._limite_dias(text, date, uuid);
+create or replace function public._limite_dias(p_ident text, p_data date, p_ignorar uuid)
 returns jsonb language plpgsql stable as $$
 declare
   -- Mesmo valor de "maxDiasPorMatricula" no config.js
-  v_max_dias int := 2;
+  v_max_dias int := 4;
   v_dias date[];
 begin
-  if p_matricula is null then return null; end if;
+  if p_ident is null then return null; end if;
   select array_agg(distinct e.data order by e.data) into v_dias
     from public.escalas e join public.escala_pins p on p.escala_id = e.id
-   where p.matricula = p_matricula and e.id is distinct from p_ignorar;
+   where public._identidade(p.matricula, p.pin_chave) = p_ident and e.id is distinct from p_ignorar;
   if v_dias is null or p_data = any(v_dias) or cardinality(v_dias) < v_max_dias then
     return null;
   end if;
   return jsonb_build_object('ok', false, 'codigo', 'limite_dias',
-    'erro', format('Essa matrícula já tem turnos em %s dias (%s). O limite é de %s dias por pessoa. Para escolher outro dia, cancele ou troque um dos seus turnos.',
+    'erro', format('Você já tem turnos em %s dias (%s). O limite é de %s dias por pessoa. Para escolher outro dia, cancele ou troque um dos seus turnos.',
                    cardinality(v_dias),
                    (select string_agg(to_char(d, 'DD/MM'), ', ') from unnest(v_dias) d),
                    v_max_dias));
@@ -372,12 +391,15 @@ declare
   v_conf jsonb;
   v_id uuid;
   v_chave text;
+  v_ident text;
 begin
   if char_length(v_nome) < 3 or char_length(v_nome) > 80 then
     return _erro('Digite seu nome (pelo menos 3 letras).');
   end if;
-  if char_length(v_mat) < 3 or char_length(v_mat) > 20 then
-    return _erro('Digite o número da sua matrícula.');
+  -- Matrícula: só números (pontos, traços e espaços são ignorados).
+  -- Única exceção: a palavra SURG, para quem é da SURG e não tem matrícula da Prefeitura.
+  if v_mat <> 'SURG' and v_mat !~ '^[0-9]{3,20}$' then
+    return _erro('Digite só os números da sua matrícula. Quem é da SURG digita SURG.');
   end if;
   if coalesce(p_pin, '') !~ '^[0-9]{4}$' then
     return _erro('O PIN precisa ter exatamente 4 números.');
@@ -390,24 +412,35 @@ begin
     return _erro('Esse horário já terminou.');
   end if;
 
-  -- trava por matrícula (limite de dias) e depois por horário (vagas)
-  perform pg_advisory_xact_lock(hashtext('matricula|' || v_mat));
+  v_chave := _chave_pin(p_pin);
+  v_ident := _identidade(v_mat, v_chave);
+
+  -- trava por pessoa (limite de dias), por PIN (PIN único) e por horário (vagas)
+  perform pg_advisory_xact_lock(hashtext('pessoa|' || v_ident));
+  perform pg_advisory_xact_lock(hashtext('pin|' || v_chave));
   perform pg_advisory_xact_lock(hashtext(concat_ws('|', p_data, p_local, p_inicio, p_fim)));
 
   if not _tem_vaga(p_data, p_local, p_inicio, p_fim, p_vagas, null) then
     return _erro('Esse horário acabou de ser preenchido por outra pessoa. Escolha outro.');
   end if;
 
-  v_conf := _limite_dias(v_mat, p_data, null);
+  v_conf := _limite_dias(v_ident, p_data, null);
   if v_conf is not null then return v_conf; end if;
 
-  v_conf := _conflito(v_nome, v_mat, p_data, p_inicio, p_fim, null);
+  v_conf := _conflito(v_nome, v_ident, p_data, p_inicio, p_fim, null);
   if v_conf is not null then return v_conf; end if;
+
+  -- SURG: o PIN identifica a pessoa. Se o mesmo PIN já está numa inscrição SURG com outro nome,
+  -- é outra pessoa (ou a mesma digitando o nome diferente).
+  if v_mat = 'SURG' and exists (
+      select 1 from escala_pins p join escalas e on e.id = p.escala_id
+       where p.matricula = 'SURG' and p.pin_chave = v_chave and _nome_cmp(e.nome) <> _nome_cmp(v_nome)) then
+    return jsonb_build_object('ok', false, 'codigo', 'pin_repetido',
+      'erro', 'Esse PIN já está em uso com outro nome. Se o PIN é seu, escreva o nome igual ao das suas outras inscrições. Se não é, escolha outros 4 números.');
+  end if;
 
   -- Cada pessoa tem seu PIN: o mesmo PIN não pode ser de duas matrículas diferentes.
   -- (Fica por último de propósito: só chega aqui quem realmente vai ocupar a vaga.)
-  v_chave := _chave_pin(p_pin);
-  perform pg_advisory_xact_lock(hashtext('pin|' || v_chave));
   if exists (select 1 from escala_pins where pin_chave = v_chave and matricula is distinct from v_mat) then
     return jsonb_build_object('ok', false, 'codigo', 'pin_repetido',
       'erro', 'Esse PIN já é usado por outra pessoa. Escolha outros 4 números.');
@@ -436,6 +469,8 @@ declare
   v_conf  jsonb;
   v_mudou boolean;
   v_mat   text;
+  v_chave text;
+  v_ident text;
 begin
   select * into v_atual from escalas where id = p_id;
   if not found then return _erro('Esse turno não existe mais (pode ter sido cancelado).'); end if;
@@ -466,9 +501,10 @@ begin
         return _erro('O novo horário já terminou.');
       end if;
     end if;
-    select matricula into v_mat from escala_pins where escala_id = p_id;
-    if v_mat is not null then
-      perform pg_advisory_xact_lock(hashtext('matricula|' || v_mat));
+    select matricula, pin_chave into v_mat, v_chave from escala_pins where escala_id = p_id;
+    v_ident := _identidade(v_mat, v_chave);
+    if v_ident is not null then
+      perform pg_advisory_xact_lock(hashtext('pessoa|' || v_ident));
     end if;
     perform pg_advisory_xact_lock(hashtext(concat_ws('|', p_data, btrim(p_local), p_inicio, p_fim)));
     if not _tem_vaga(p_data, btrim(p_local), p_inicio, p_fim, p_vagas, p_id) then
@@ -476,15 +512,16 @@ begin
     end if;
     -- a coordenação pode passar do limite de dias
     if v_papel <> 'admin' then
-      v_conf := _limite_dias(v_mat, p_data, p_id);
+      v_conf := _limite_dias(v_ident, p_data, p_id);
       if v_conf is not null then return v_conf; end if;
     end if;
   end if;
 
-  if v_mat is null then
-    select matricula into v_mat from escala_pins where escala_id = p_id;
+  if v_ident is null then
+    select matricula, pin_chave into v_mat, v_chave from escala_pins where escala_id = p_id;
+    v_ident := _identidade(v_mat, v_chave);
   end if;
-  v_conf := _conflito(v_nome, v_mat, p_data, p_inicio, p_fim, p_id);
+  v_conf := _conflito(v_nome, v_ident, p_data, p_inicio, p_fim, p_id);
   if v_conf is not null then return v_conf; end if;
 
   update escalas
@@ -717,6 +754,8 @@ alter function public._tem_vaga(date, text, time, time, int, uuid) set search_pa
 alter function public._conflito(text, text, date, time, time, uuid) set search_path = public;
 alter function public._checa_checkin(uuid, text)                   set search_path = public;
 alter function public._sessao_expirada()                           set search_path = public;
+alter function public._identidade(text, text)                      set search_path = public;
+alter function public._nome_cmp(text)                              set search_path = public;
 alter function public._prazo_troca()                               set search_path = public;
 alter function public._msg_prazo(text)                             set search_path = public;
 
@@ -734,6 +773,8 @@ revoke all on function public._checa_checkin(uuid, text)                       f
 revoke all on function public._coordenador(text)                               from public, anon, authenticated;
 revoke all on function public._chave_pin(text)                                 from public, anon, authenticated;
 revoke all on function public._sessao_expirada()                               from public, anon, authenticated;
+revoke all on function public._identidade(text, text)                          from public, anon, authenticated;
+revoke all on function public._nome_cmp(text)                                  from public, anon, authenticated;
 revoke all on function public._prazo_troca()                                   from public, anon, authenticated;
 revoke all on function public._msg_prazo(text)                                 from public, anon, authenticated;
 revoke all on function public.definir_pin_admin(text)                          from public, anon, authenticated;
