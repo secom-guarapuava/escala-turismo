@@ -136,6 +136,16 @@
   const iconeDe = (loc) => ICONES[loc.icone] || ICONES.padrao;
   const ICO_CAMERA = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 8h3l2-3h6l2 3h3a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V9a1 1 0 0 1 1-1z"/><circle cx="12" cy="13" r="3.5"/></svg>';
   const ICO_VIRAR = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 11a8 8 0 0 0-14.3-4.9L4 8"/><path d="M4 4v4h4"/><path d="M4 13a8 8 0 0 0 14.3 4.9L20 16"/><path d="M20 20v-4h-4"/></svg>';
+  const ICO_CADEADO = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/></svg>';
+
+  /* ---------------- dias e turnos fechados pela coordenação ----------------
+     Um fechamento vale para um dia; local vazio = os dois brinquedos; horário vazio = o dia todo. */
+  const bloqueioCobre = (b, iso, local, ini, fim) => b.data === iso && (!b.local || b.local === local)
+    && (!b.hora_inicio || (hm(b.hora_inicio) === hm(ini) && hm(b.hora_fim) === hm(fim)));
+  // o mais amplo primeiro (dia todo > brinquedo no dia > turno), como no banco
+  const ordemBloqueio = (a, b) => (a.local ? 1 : 0) - (b.local ? 1 : 0) || (a.hora_inicio ? 1 : 0) - (b.hora_inicio ? 1 : 0)
+    || String(a.criado_em || '').localeCompare(String(b.criado_em || ''));
+  const msgFechado = (motivo) => `Esse horário foi fechado pela coordenação${motivo ? ` (${motivo})` : ''}. Escolha outro.`;
 
   /* =====================================================================
      BACK-END 1: Supabase (online, tempo real)
@@ -168,17 +178,21 @@
       modo: 'online',
       fotoMax: 1024,
       async carregar() {
-        const [e, c] = await Promise.all([
+        const [e, c, b] = await Promise.all([
           sb.from('escalas').select('id,data,local,hora_inicio,hora_fim,nome,criado_em,atualizado_em')
             .gte('data', C.periodo.inicio).lte('data', C.periodo.fim).order('data').range(0, 4999),
           sb.from('checkins').select('id,escala_id,criado_em')
             .order('criado_em', { ascending: false }).range(0, 4999),
+          sb.from('bloqueios').select('id,data,local,hora_inicio,hora_fim,motivo,criado_em')
+            .gte('data', C.periodo.inicio).lte('data', C.periodo.fim).order('data').range(0, 999),
         ]);
         if (e.error) throw new Error(traduz(e.error));
         if (c.error) throw new Error(traduz(c.error));
-        return { escalas: e.data, checkins: c.data };
+        // Se o banco ainda não tem a tabela de fechados (setup.sql antigo), a escala funciona igual.
+        return { escalas: e.data, checkins: c.data, bloqueios: b.error ? [] : b.data };
       },
-      reservar: (p) => rpc('reservar_turno', { p_data: p.data, p_local: p.local, p_inicio: p.inicio, p_fim: p.fim, p_nome: p.nome, p_matricula: p.matricula, p_pin: p.pin, p_vagas: p.vagas }),
+      // p_token só vai quando a coordenação inscreve alguém (o banco antigo não conhece esse campo)
+      reservar: (p) => rpc('reservar_turno', { p_data: p.data, p_local: p.local, p_inicio: p.inicio, p_fim: p.fim, p_nome: p.nome, p_matricula: p.matricula, p_pin: p.pin, p_vagas: p.vagas, ...(p.token ? { p_token: p.token } : {}) }),
       editar: (id, pin, p) => rpc('editar_turno', { p_id: id, p_pin: pin, p_data: p.data, p_local: p.local, p_inicio: p.inicio, p_fim: p.fim, p_nome: p.nome, p_vagas: p.vagas }),
       cancelar: (id, pin) => rpc('cancelar_turno', { p_id: id, p_pin: pin }),
       conferirCheckin: (id, pin) => rpc('conferir_checkin', { p_id: id, p_pin: pin }),
@@ -188,11 +202,18 @@
       sairCoordenacao: (token) => rpc('sair_coordenacao', { p_token: token }),
       fotosDoDia: (token, data) => rpc('fotos_do_dia', { p_token: token, p_data: data }),
       listaCoordenacao: (token) => rpc('lista_coordenacao', { p_token: token }),
+      fecharTurnos: (token, d) => rpc('fechar_turnos', { p_token: token, p_data: d.data, p_local: d.local || null, p_inicio: d.inicio || null, p_fim: d.fim || null, p_motivo: d.motivo || null }),
+      reabrirTurnos: (token, id) => rpc('reabrir_turnos', { p_token: token, p_id: id }),
+      redefinirPin: (token, id, pin) => rpc('redefinir_pin', { p_token: token, p_escala: id, p_pin: pin }),
       assinar(aoMudar, aoStatus) {
         sb.channel('escala-turismo')
           .on('postgres_changes', { event: '*', schema: 'public', table: 'escalas' }, aoMudar)
           .on('postgres_changes', { event: '*', schema: 'public', table: 'checkins' }, aoMudar)
           .subscribe((st) => aoStatus(st === 'SUBSCRIBED' ? 'on' : ['CHANNEL_ERROR', 'TIMED_OUT', 'CLOSED'].includes(st) ? 'off' : 'conectando'));
+        // canal separado: se o banco ainda não tiver a tabela, o "ao vivo" da escala não cai
+        sb.channel('escala-fechados')
+          .on('postgres_changes', { event: '*', schema: 'public', table: 'bloqueios' }, aoMudar)
+          .subscribe();
       },
     };
   }
@@ -203,18 +224,30 @@
   function apiLocal() {
     const K = 'escala-turismo:teste:v1';
     const ADMIN = '00000000';
-    const vazio = () => ({ escalas: [], pins: {}, mats: {}, checkins: [], fotos: {}, sessoes: {} });
+    const vazio = () => ({ escalas: [], pins: {}, mats: {}, checkins: [], fotos: {}, sessoes: {}, bloqueios: [] });
     const ler = () => {
       let db; try { db = JSON.parse(localStorage.getItem(K)); } catch (e) { db = null; }
       db = db || vazio();
       for (const k of ['pins', 'mats', 'fotos', 'sessoes']) db[k] = db[k] || {};
+      db.bloqueios = db.bloqueios || [];
       return db;
     };
     const gravar = (db) => { try { localStorage.setItem(K, JSON.stringify(db)); return true; } catch (e) { return false; } };
     const err = (m) => ({ ok: false, erro: m });
     const sessao = () => ({ ok: false, codigo: 'sessao', erro: 'O acesso da coordenação expirou. Entre de novo com o PIN da coordenação.' });
-    const papel = (db, id, pin) => (pin === ADMIN ? 'admin' : pin && db.pins[id] === pin ? 'dono' : null);
+    // O PIN é da pessoa: vale o do turno ou o de outro turno da mesma matrícula (fora SURG).
+    const papel = (db, id, pin) => {
+      if (pin === ADMIN) return 'admin';
+      if (!pin) return null;
+      if (db.pins[id] === pin) return 'dono';
+      const mat = db.mats[id];
+      if (/^\d{4}$/.test(pin) && mat && mat !== MATRICULA_SURG && Object.keys(db.mats).some((k) => k !== id && db.mats[k] === mat && db.pins[k] === pin)) return 'dono';
+      return null;
+    };
+    const pinErrado = (pin) => ({ ok: false, codigo: 'pin_errado', erro: /^\d{6,12}$/.test(pin || '') ? 'PIN incorreto.' : /^\d{4}$/.test(pin || '') ? 'PIN incorreto. Confira os 4 números e tente de novo. Esqueceu o PIN? Fale com a coordenação.' : 'O PIN tem 4 números. Confira e tente de novo.' });
     const coordOk = (db, token) => !!(token && db.sessoes[token] && db.sessoes[token] > Date.now());
+    const fechadoEm = (db, d, l, i, f) => { const b = db.bloqueios.filter((x) => bloqueioCobre(x, d, l, i, f)).sort(ordemBloqueio)[0]; return b ? (b.motivo || '') : null; };
+    const fechadoTurno = (db, e) => fechadoEm(db, e.data, e.local, e.hora_inicio, e.hora_fim);
     const novoId = () => (window.crypto && crypto.randomUUID ? crypto.randomUUID() : 'id-' + Date.now().toString(36) + Math.random().toString(36).slice(2));
     const sobrepoe = (a, b) => a[0] < b[1] && b[0] < a[1];
     const hashTexto = (s) => { let h = 2166136261; for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619); } return (h >>> 0).toString(16) + ':' + s.length; };
@@ -234,7 +267,8 @@
     }
     function limiteDias(db, ident, d, ignorar) {
       if (!ident) return null;
-      const dias = [...new Set(db.escalas.filter((x) => x.id !== ignorar && identTurno(db, x.id) === ident).map((x) => x.data))].sort();
+      // turno fechado pela coordenação não conta
+      const dias = [...new Set(db.escalas.filter((x) => x.id !== ignorar && identTurno(db, x.id) === ident && fechadoTurno(db, x) == null).map((x) => x.data))].sort();
       if (dias.includes(d) || dias.length < MAX_DIAS) return null;
       return { ok: false, codigo: 'limite_dias', erro: `Você já tem turnos em ${dias.length} dias (${dias.map(ddmm).join(', ')}). O limite é de ${MAX_DIAS} dias por pessoa. Para escolher outro dia, cancele ou troque um dos seus turnos.` };
     }
@@ -248,6 +282,7 @@
     function checaCheckin(db, e, pp) {
       if (db.checkins.some((c) => c.escala_id === e.id)) return err('A presença deste turno já foi registrada.');
       if (pp === 'admin') return null;
+      if (fechadoTurno(db, e) != null) return err('Este turno foi fechado pela coordenação. Não precisa registrar presença.');
       const [a, b] = faixa(e.data, e.hora_inicio, e.hora_fim);
       if (Date.now() < a - ANTEC) return err(`O registro abre às ${horaDe(a - ANTEC)} do dia ${ddmm(isoDeTs(a - ANTEC))}.`);
       if (Date.now() > b) return err('Esse turno já terminou. Para registrar agora, fale com a coordenação.');
@@ -263,41 +298,61 @@
       limpar() { localStorage.removeItem(K); avisar(); },
       async carregar() {
         const db = ler();
-        return { escalas: db.escalas, checkins: db.checkins.map((c) => ({ id: c.id, escala_id: c.escala_id, criado_em: c.criado_em })) };
+        return { escalas: db.escalas, checkins: db.checkins.map((c) => ({ id: c.id, escala_id: c.escala_id, criado_em: c.criado_em })), bloqueios: db.bloqueios };
       },
       async reservar(p) {
         const db = ler();
         const v = validaSlot(p); if (v) return v;
-        const mat = limpaMatricula(p.matricula);
+        let mat = limpaMatricula(p.matricula);
         if (!matriculaValida(mat)) return err(MSG_MATRICULA);
         if (!/^\d{4}$/.test(p.pin || '')) return err('O PIN precisa ter exatamente 4 números.');
         if (faixa(p.data, p.inicio, p.fim)[1] <= Date.now()) return err('Esse horário já terminou.');
-        if (ocupadas(db, p.data, p.local, p.inicio, p.fim) >= (p.vagas || 1)) return err('Esse horário acabou de ser preenchido por outra pessoa. Escolha outro.');
-        const ident = identDe(mat, p.pin);
-        const lim = limiteDias(db, ident, p.data); if (lim) return lim;
+        const fech = fechadoEm(db, p.data, p.local, p.inicio, p.fim);
+        if (fech != null) return { ok: false, codigo: 'fechado', erro: msgFechado(fech) };
         const nome = limpaNome(p.nome);
-        const c = conflito(db, nome, ident, p.data, p.inicio, p.fim); if (c) return c;
+        const ids = Object.keys(db.pins);
+        // mesmo PIN e mesmo nome com outra matrícula = mesma pessoa: fica na matrícula de antes
+        let outra = null;
+        if (!ids.some((k) => db.pins[k] === p.pin && db.mats[k] === mat)) {
+          const cont = {};
+          for (const x of db.escalas) if (db.pins[x.id] === p.pin && db.mats[x.id] && nomeCmp(x.nome) === nomeCmp(nome)) cont[db.mats[x.id]] = (cont[db.mats[x.id]] || 0) + 1;
+          outra = Object.keys(cont).sort((a, b) => cont[b] - cont[a])[0] || null;
+          if (outra) mat = outra;
+        }
+        if (ocupadas(db, p.data, p.local, p.inicio, p.fim) >= (p.vagas || 1)) return err('Esse horário acabou de ser preenchido por outra pessoa. Escolha outro.');
         if (mat === MATRICULA_SURG && db.escalas.some((x) => db.mats[x.id] === MATRICULA_SURG && db.pins[x.id] === p.pin && nomeCmp(x.nome) !== nomeCmp(nome))) {
           return { ok: false, codigo: 'pin_repetido', erro: 'Esse PIN já está em uso com outro nome. Se o PIN é seu, escreva o nome igual ao das suas outras inscrições. Se não é, escolha outros 4 números.' };
         }
-        if (Object.keys(db.pins).some((k) => db.pins[k] === p.pin && db.mats[k] !== mat)) {
+        if (mat === MATRICULA_SURG && db.escalas.some((x) => db.mats[x.id] === MATRICULA_SURG && db.pins[x.id] !== p.pin && nomeCmp(x.nome) === nomeCmp(nome))) {
+          return { ok: false, codigo: 'pin_outro', erro: 'Já existe inscrição da SURG com esse nome e outro PIN. Se é você, use o mesmo PIN da primeira inscrição (esqueceu? a coordenação pode trocar). Se é outra pessoa com o mesmo nome, acrescente um sobrenome.' };
+        }
+        if (!coordOk(db, p.token) && mat !== MATRICULA_SURG && ids.some((k) => db.mats[k] === mat) && !ids.some((k) => db.mats[k] === mat && db.pins[k] === p.pin)) {
+          return { ok: false, codigo: 'pin_outro', erro: 'Essa matrícula já tem turno com outro PIN. Use o mesmo PIN que você criou na primeira inscrição. Esqueceu? A coordenação pode trocar o seu PIN.' };
+        }
+        const ident = identDe(mat, p.pin);
+        const lim = limiteDias(db, ident, p.data); if (lim) return lim;
+        const c = conflito(db, nome, ident, p.data, p.inicio, p.fim); if (c) return c;
+        if (ids.some((k) => db.pins[k] === p.pin && db.mats[k] !== mat)) {
           return { ok: false, codigo: 'pin_repetido', erro: 'Esse PIN já é usado por outra pessoa. Escolha outros 4 números.' };
         }
         const id = novoId(); const agora = new Date().toISOString();
         db.escalas.push({ id, data: p.data, local: p.local, hora_inicio: p.inicio, hora_fim: p.fim, nome, criado_em: agora, atualizado_em: agora });
         db.pins[id] = p.pin;
         db.mats[id] = mat;
-        return salvar(db) || { ok: true, id };
+        return salvar(db) || { ok: true, id, matricula: outra };
       },
       async editar(id, pin, p) {
         const db = ler(); const e = db.escalas.find((x) => x.id === id);
         if (!e) return err('Esse turno não existe mais (pode ter sido cancelado).');
-        const pp = papel(db, id, pin); if (!pp) return err('PIN incorreto.');
+        const pp = papel(db, id, pin); if (!pp) return pinErrado(pin);
         if (pp !== 'admin' && db.checkins.some((c) => c.escala_id === id)) return err('Este turno já tem presença registrada. Só a coordenação pode alterar.');
         const v = validaSlot(p); if (v) return v;
         const mudou = p.data !== e.data || p.local !== e.local || p.inicio !== hm(e.hora_inicio) || p.fim !== hm(e.hora_fim);
         if (mudou) {
-          if (pp !== 'admin' && faixa(e.data, e.hora_inicio, e.hora_fim)[0] - PRAZO_TROCA <= Date.now()) return err(msgPrazo('trocar'));
+          const fech = fechadoEm(db, p.data, p.local, p.inicio, p.fim);
+          if (fech != null) return { ok: false, codigo: 'fechado', erro: msgFechado(fech) };
+          // turno fechado pela coordenação: pode sair dele mesmo perto do horário
+          if (pp !== 'admin' && fechadoTurno(db, e) == null && faixa(e.data, e.hora_inicio, e.hora_fim)[0] - PRAZO_TROCA <= Date.now()) return err(msgPrazo('trocar'));
           if (pp !== 'admin' && faixa(p.data, p.inicio, p.fim)[1] <= Date.now()) return err('O novo horário já terminou.');
           if (ocupadas(db, p.data, p.local, p.inicio, p.fim, id) >= (p.vagas || 1)) return err('Esse horário já está preenchido. Escolha outro.');
           if (pp !== 'admin') { const lim = limiteDias(db, identTurno(db, id), p.data, id); if (lim) return lim; }
@@ -310,10 +365,10 @@
       async cancelar(id, pin) {
         const db = ler(); const e = db.escalas.find((x) => x.id === id);
         if (!e) return err('Esse turno não existe mais.');
-        const pp = papel(db, id, pin); if (!pp) return err('PIN incorreto.');
+        const pp = papel(db, id, pin); if (!pp) return pinErrado(pin);
         if (pp !== 'admin') {
           if (db.checkins.some((c) => c.escala_id === id)) return err('Este turno já tem presença registrada. Só a coordenação pode cancelar.');
-          if (faixa(e.data, e.hora_inicio, e.hora_fim)[0] - PRAZO_TROCA <= Date.now()) return err(msgPrazo('cancelar'));
+          if (fechadoTurno(db, e) == null && faixa(e.data, e.hora_inicio, e.hora_fim)[0] - PRAZO_TROCA <= Date.now()) return err(msgPrazo('cancelar'));
         }
         db.escalas = db.escalas.filter((x) => x.id !== id);
         db.checkins = db.checkins.filter((c) => c.escala_id !== id);
@@ -325,13 +380,13 @@
       async conferirCheckin(id, pin) {
         const db = ler(); const e = db.escalas.find((x) => x.id === id);
         if (!e) return err('Esse turno não existe mais.');
-        const pp = papel(db, id, pin); if (!pp) return err('PIN incorreto.');
+        const pp = papel(db, id, pin); if (!pp) return pinErrado(pin);
         return checaCheckin(db, e, pp) || { ok: true, papel: pp, nome: e.nome, local: e.local, matricula: db.mats[id] || '', agora: Date.now() };
       },
       async checkin(id, pin, f) {
         const db = ler(); const e = db.escalas.find((x) => x.id === id);
         if (!e) return err('Esse turno não existe mais.');
-        const pp = papel(db, id, pin); if (!pp) return err('PIN incorreto.');
+        const pp = papel(db, id, pin); if (!pp) return pinErrado(pin);
         const ch = checaCheckin(db, e, pp); if (ch) return ch;
         if (!fotoValida(f.foto, 2000000) || !fotoValida(f.thumb, 300000)) return err('Foto inválida. Tire a foto de novo.');
         const h = hashTexto(f.foto);
@@ -348,7 +403,7 @@
         if (!e) return err('Esse turno não existe mais.');
         if (!coordOk(db, cred.token)) {
           if (!cred.pin) return cred.token ? sessao() : err('Digite o PIN.');
-          if (!papel(db, id, cred.pin)) return err('PIN incorreto.');
+          if (!papel(db, id, cred.pin)) return pinErrado(cred.pin);
         }
         const f = db.fotos[id];
         if (!f) return err('Esse turno não tem foto de presença.');
@@ -375,6 +430,37 @@
           .map((e) => { const f = db.fotos[e.id] || {}; return { id: e.id, data: e.data, local: e.local, inicio: hm(e.hora_inicio), fim: hm(e.hora_fim), nome: e.nome, matricula: db.mats[e.id] || null, presenca_em: ck.get(e.id) || null, lat: f.lat ?? null, lng: f.lng ?? null, precisao_m: f.precisao_m ?? null, endereco: f.endereco || null }; });
         return { ok: true, linhas };
       },
+      async fecharTurnos(token, d) {
+        const db = ler(); if (!coordOk(db, token)) return sessao();
+        if (!d.data) return err('Escolha o dia.');
+        if (!d.inicio !== !d.fim || (d.inicio && d.inicio === d.fim)) return err('Horário inválido.');
+        const local = d.local || null, ini = d.inicio || null, fim = d.fim || null;
+        const motivo = limpaNome(d.motivo).slice(0, 80) || null;
+        let b = db.bloqueios.find((x) => x.data === d.data && (x.local || null) === local && (x.hora_inicio || null) === ini && (x.hora_fim || null) === fim);
+        if (b) b.motivo = motivo;
+        else { b = { id: novoId(), data: d.data, local, hora_inicio: ini, hora_fim: fim, motivo, criado_em: new Date().toISOString() }; db.bloqueios.push(b); }
+        const inscritos = db.escalas.filter((e) => e.data === d.data && (!local || e.local === local) && (!ini || (hm(e.hora_inicio) === ini && hm(e.hora_fim) === fim))).length;
+        return salvar(db) || { ok: true, id: b.id, inscritos };
+      },
+      async reabrirTurnos(token, id) {
+        const db = ler(); if (!coordOk(db, token)) return sessao();
+        db.bloqueios = db.bloqueios.filter((b) => b.id !== id);
+        return salvar(db) || { ok: true };
+      },
+      async redefinirPin(token, id, pin) {
+        const db = ler(); if (!coordOk(db, token)) return sessao();
+        if (!/^\d{4}$/.test(pin || '')) return err('O PIN precisa ter exatamente 4 números.');
+        const e = db.escalas.find((x) => x.id === id); if (!e) return err('Esse turno não existe mais.');
+        const mat = db.mats[id], antigo = db.pins[id];
+        // turnos da mesma pessoa: mesma matrícula; na SURG, mesmo PIN ou mesmo nome
+        const alvo = db.escalas.filter((x) => x.id === id || (mat && mat !== MATRICULA_SURG && db.mats[x.id] === mat)
+          || (mat === MATRICULA_SURG && db.mats[x.id] === MATRICULA_SURG && (db.pins[x.id] === antigo || nomeCmp(x.nome) === nomeCmp(e.nome))));
+        const ids = new Set(alvo.map((x) => x.id));
+        if (Object.keys(db.pins).some((k) => !ids.has(k) && db.pins[k] === pin)) return { ok: false, codigo: 'pin_repetido', erro: 'Esse PIN já é usado por outra pessoa. Escolha outros 4 números.' };
+        for (const k of ids) db.pins[k] = pin;
+        const dias = [...new Set(alvo.map((x) => x.data))].sort().map(ddmm).join(', ');
+        return salvar(db) || { ok: true, nome: e.nome, turnos: ids.size, dias };
+      },
       assinar(aoMudar, aoStatus) { ouvintes.push(aoMudar); aoStatus('teste'); },
     };
   }
@@ -390,8 +476,8 @@
   }
   const ehCoord = () => !!(S.coord && S.coord.expira > Date.now());
   const S = {
-    escalas: [], checkins: [],
-    porId: new Map(), porSlot: new Map(), ckPorEscala: new Map(),
+    escalas: [], checkins: [], bloqueios: [],
+    porId: new Map(), porSlot: new Map(), ckPorEscala: new Map(), bloqPorDia: new Map(),
     dias: diasDoPeriodo(), dia: null, aba: 'escala',
     busca: '',
     meuNome: (() => { try { return localStorage.getItem(KEY_NOME) || ''; } catch (e) { return ''; } })(),
@@ -412,6 +498,24 @@
       S.porSlot.get(k).push(e);
     }
     for (const lista of S.porSlot.values()) lista.sort((a, b) => String(a.criado_em).localeCompare(String(b.criado_em)));
+    S.bloqPorDia = new Map();
+    for (const b of S.bloqueios) {
+      if (!S.bloqPorDia.has(b.data)) S.bloqPorDia.set(b.data, []);
+      S.bloqPorDia.get(b.data).push(b);
+    }
+    for (const lista of S.bloqPorDia.values()) lista.sort(ordemBloqueio);
+  }
+
+  // Fechamento da coordenação que vale para esse horário (ou null se está aberto)
+  const fechamento = (iso, local, ini, fim) => (S.bloqPorDia.get(iso) || []).find((b) => bloqueioCobre(b, iso, local, ini, fim)) || null;
+  const bloqueioDoTurno = (e) => fechamento(e.data, e.local, e.hora_inicio, e.hora_fim);
+  // Fechamento do dia inteiro (os dois brinquedos, todos os horários), se houver
+  const bloqueioDoDia = (iso) => (S.bloqPorDia.get(iso) || []).find((b) => !b.local && !b.hora_inicio) || null;
+  const comMotivo = (b) => (b && b.motivo ? ` (${b.motivo})` : '');
+  function descBloqueio(b) {
+    const quem = b.local ? nomeLocal(b.local) : 'Os dois brinquedos';
+    const quando = b.hora_inicio ? `${hm(b.hora_inicio)}–${hm(b.hora_fim)}` : 'o dia todo';
+    return `${dataCurta(b.data)} · ${quem} · ${quando}`;
   }
 
   function locaisVisiveis() {
@@ -424,6 +528,7 @@
     const lista = (loc.desconhecido ? [] : turnosDe(loc, iso)).map((t) => ({
       data: iso, local: loc.id, inicio: t.inicio, fim: t.fim, vagas: loc.vagas,
       ocupantes: S.porSlot.get(chave(iso, loc.id, t.inicio, t.fim)) || [], extra: false,
+      fechado: fechamento(iso, loc.id, t.inicio, t.fim),
     }));
     const conhecidas = new Set(lista.map((s) => chave(s.data, s.local, s.inicio, s.fim)));
     const extras = new Map();
@@ -431,25 +536,29 @@
       if (e.data !== iso || e.local !== loc.id) continue;
       const k = chave(e.data, e.local, e.hora_inicio, e.hora_fim);
       if (conhecidas.has(k)) continue;
-      if (!extras.has(k)) extras.set(k, { data: iso, local: loc.id, inicio: e.hora_inicio, fim: e.hora_fim, vagas: 0, ocupantes: [], extra: true });
+      if (!extras.has(k)) extras.set(k, { data: iso, local: loc.id, inicio: e.hora_inicio, fim: e.hora_fim, vagas: 0, ocupantes: [], extra: true, fechado: fechamento(iso, loc.id, e.hora_inicio, e.hora_fim) });
       extras.get(k).ocupantes.push(e);
     }
     return [...lista, ...[...extras.values()].sort((a, b) => a.inicio.localeCompare(b.inicio))];
   }
 
+  // Vagas do dia, sem contar os horários fechados pela coordenação.
   function resumoDia(iso) {
-    let vagas = 0, ocupadas = 0;
+    let vagas = 0, ocupadas = 0, turnos = 0, fechados = 0;
     for (const loc of LOCAIS) for (const s of slotsDe(iso, loc)) {
       if (s.extra) continue;
+      turnos++;
+      if (s.fechado) { fechados++; continue; }
       vagas += s.vagas;
       ocupadas += Math.min(s.vagas, s.ocupantes.length);
     }
-    return { vagas, ocupadas, livres: vagas - ocupadas };
+    return { vagas, ocupadas, livres: vagas - ocupadas, fechados, fechado: turnos > 0 && fechados === turnos };
   }
 
   function statusDe(e) {
     const ck = S.ckPorEscala.get(e.id);
     if (ck) return { cod: 'presente', txt: `No local · ${horaDe(ck.criado_em)}` };
+    if (bloqueioDoTurno(e)) return { cod: 'fechado', txt: 'Turno fechado' };
     const [a, b] = faixa(e.data, e.hora_inicio, e.hora_fim);
     const agora = Date.now();
     if (agora < a - ANTEC) return { cod: 'agendado', txt: 'Agendado' };
@@ -501,26 +610,35 @@
       return;
     }
     const r = resumoDia(iso);
+    const bDia = bloqueioDoDia(iso);
+    const situacao = r.fechado
+      ? `<strong class="dia-fechado-txt">${ICO_CADEADO}Dia fechado pela coordenação${esc(comMotivo(bDia))}</strong>`
+      : `${r.ocupadas} de ${r.vagas} vagas preenchidas${r.livres ? ` · <strong>${r.livres} livre${r.livres > 1 ? 's' : ''}</strong>` : ' · dia completo'}${r.fechados ? ` · ${r.fechados} turno${r.fechados > 1 ? 's fechados' : ' fechado'}` : ''}`;
     cab.innerHTML = `
       <div>
         <h2>${esc(dataLonga(iso))}${iso === hojeIso() ? ' · hoje' : ''}</h2>
-        <p>${r.ocupadas} de ${r.vagas} vagas preenchidas${r.livres ? ` · <strong>${r.livres} livre${r.livres > 1 ? 's' : ''}</strong>` : ' · dia completo'}</p>
+        <p>${situacao}</p>
       </div>
-      <button type="button" class="btn btn-sec btn-sm" data-compartilhar>Enviar escala do dia</button>`;
+      <div class="dia-cab-acoes">
+        ${ehCoord() ? `<button type="button" class="btn btn-sec btn-sm" data-bloquear="${iso}">${ICO_CADEADO}<span>Fechar dia ou turno</span></button>` : ''}
+        <button type="button" class="btn btn-sec btn-sm" data-compartilhar>Enviar escala do dia</button>
+      </div>`;
 
     if (!S.carregado) { box.innerHTML = '<p class="vazio-msg">Carregando a escala…</p>'; return; }
 
     box.innerHTML = locaisVisiveis().map((loc) => {
       const slots = slotsDe(iso, loc);
       if (loc.desconhecido && !slots.length) return '';
-      const tot = slots.filter((s) => !s.extra).reduce((n, s) => n + s.vagas, 0);
-      const oc = slots.filter((s) => !s.extra).reduce((n, s) => n + Math.min(s.vagas, s.ocupantes.length), 0);
+      const abertos = slots.filter((s) => !s.extra && !s.fechado);
+      const tot = abertos.reduce((n, s) => n + s.vagas, 0);
+      const oc = abertos.reduce((n, s) => n + Math.min(s.vagas, s.ocupantes.length), 0);
+      const todoFechado = slots.length > 0 && slots.every((s) => s.fechado);
       return `
-        <article class="local" style="--cor:${esc(loc.cor)}">
+        <article class="local${todoFechado ? ' local-fechado' : ''}" style="--cor:${esc(loc.cor)}">
           <header class="local-cab">
             <span class="local-ico">${iconeDe(loc)}</span>
             <h3>${esc(loc.nome)}</h3>
-            ${tot ? `<span class="local-cont">${oc}/${tot}</span>` : ''}
+            ${todoFechado ? '<span class="local-cont">fechado</span>' : tot ? `<span class="local-cont">${oc}/${tot}</span>` : ''}
           </header>
           <ul class="turnos">${slots.map((s) => linhasDoSlot(s, loc)).join('')}</ul>
         </article>`;
@@ -530,6 +648,20 @@
   function linhasDoSlot(s, loc) {
     const out = [];
     const hora = `${s.inicio}–${s.fim}`;
+    if (s.fechado) {
+      // Horário fechado pela coordenação: sem vagas livres; quem já estava inscrito continua listado.
+      out.push(`
+        <li class="turno turno-fechado">
+          <div class="turno-main">
+            <span class="turno-hora">${hora}</span>
+            <span class="turno-quem">
+              <span class="turno-nome">Fechado pela coordenação</span>
+              ${s.fechado.motivo ? `<span class="turno-motivo">${esc(s.fechado.motivo)}</span>` : ''}
+            </span>
+            <span class="turno-acao turno-cadeado">${ICO_CADEADO}</span>
+          </div>
+        </li>`);
+    }
     for (const e of s.ocupantes) {
       const st = statusDe(e);
       out.push(`
@@ -545,6 +677,7 @@
           ${st.podeRegistrar ? `<div class="turno-extra"><button type="button" class="btn btn-ok" data-checkin="${esc(e.id)}">${ICO_CAMERA}<span>Estou no local · tirar foto</span></button></div>` : ''}
         </li>`);
     }
+    if (s.fechado) return out.join('');
     for (let i = s.ocupantes.length; i < s.vagas; i++) {
       const passou = terminou(s.data, s.inicio, s.fim);
       out.push(`
@@ -565,8 +698,8 @@
     $('#dias').innerHTML = S.dias.map((iso) => {
       const d = dUTC(iso);
       const r = S.carregado ? resumoDia(iso) : null;
-      const cls = !r ? '' : r.livres === 0 ? 'cheio' : r.ocupadas === 0 ? 'vazio' : 'parcial';
-      const info = !r ? '…' : r.livres === 0 ? 'completo' : `${r.livres} livre${r.livres > 1 ? 's' : ''}`;
+      const cls = !r ? '' : r.fechado ? 'bloq' : r.livres === 0 ? 'cheio' : r.ocupadas === 0 ? 'vazio' : 'parcial';
+      const info = !r ? '…' : r.fechado ? 'fechado' : r.livres === 0 ? 'completo' : `${r.livres} livre${r.livres > 1 ? 's' : ''}`;
       const sel = iso === S.dia;
       return `
         <button type="button" class="dia ${cls}${sel ? ' sel' : ''}${iso === hoje ? ' hoje' : ''}${iso < hoje ? ' passado' : ''}"
@@ -602,7 +735,8 @@
       </div>
       ${meus.length ? `<ul>${meus.slice(0, 8).map((e) => {
         const loc = localPorId(e.local);
-        return `<li><button type="button" style="--cor:${esc(loc.cor)}" data-ir-dia="${e.data}">${esc(dataCurta(e.data))} · ${esc(loc.nome)} · ${e.hora_inicio}–${e.hora_fim}</button></li>`;
+        const fech = bloqueioDoTurno(e);
+        return `<li><button type="button" class="${fech ? 'meu-fechado' : ''}" style="--cor:${esc(loc.cor)}" data-ir-dia="${e.data}"><span>${esc(dataCurta(e.data))} · ${esc(loc.nome)} · ${e.hora_inicio}–${e.hora_fim}${fech ? ' · <strong>fechado</strong>' : ''}</span></button></li>`;
       }).join('')}</ul>${meus.length > 8 ? `<p class="nota">e mais ${meus.length - 8}.</p>` : ''}`
         : '<p class="nota">Nenhum turno futuro nesse nome. Escolha um horário livre abaixo.</p>'}`;
   }
@@ -610,7 +744,8 @@
   /* ---------- aba Visão geral ---------- */
   function renderGeral() {
     const tab = $('#tabela');
-    if (!ehCoord()) { tab.innerHTML = ''; $('#geral-resumo').innerHTML = ''; $('#fotos-grade').innerHTML = ''; fotosHtml = ''; return; }
+    if (!ehCoord()) { tab.innerHTML = ''; $('#geral-resumo').innerHTML = ''; $('#fotos-grade').innerHTML = ''; $('#fechamentos-lista').innerHTML = ''; fotosHtml = ''; return; }
+    renderFechamentos();
     const locs = LOCAIS;
     const cols = locs.flatMap((loc) => turnosDe(loc).map((t) => ({ loc, t })));
     const busca = normaliza(S.busca);
@@ -622,8 +757,9 @@
         const ocup = S.porSlot.get(chave(iso, loc.id, t.inicio, t.fim)) || [];
         const abre = turnosDe(loc, iso).some((x) => x.inicio === t.inicio && x.fim === t.fim);
         if (!abre && !ocup.length) return '<td class="fechado"><span class="cel-fechado" title="Sem turno nesse horário">—</span></td>';
-        vagas += abre ? loc.vagas : 0;
-        preench += abre ? Math.min(loc.vagas, ocup.length) : 0;
+        const bloq = fechamento(iso, loc.id, t.inicio, t.fim);
+        vagas += abre && !bloq ? loc.vagas : 0;
+        preench += abre && !bloq ? Math.min(loc.vagas, ocup.length) : 0;
         const pessoas = ocup.map((e) => {
           const st = statusDe(e);
           if (st.cod === 'presente') presencas++;
@@ -631,6 +767,9 @@
           if (achou) achados++;
           return `<button type="button" class="cel-pessoa st-${st.cod}${achou ? ' achado' : ''}" data-abrir="${esc(e.id)}" title="${esc(st.txt)}">${esc(e.nome)}</button>`;
         });
+        if (bloq) {
+          return `<td class="bloq"><span class="cel-bloq" title="${esc(`Fechado pela coordenação${comMotivo(bloq)}`)}">${ICO_CADEADO}fechado${bloq.motivo ? ` · ${esc(bloq.motivo)}` : ''}</span>${pessoas.join('')}</td>`;
+        }
         const passou = terminou(iso, t.inicio, t.fim);
         for (let i = ocup.length; abre && i < loc.vagas; i++) {
           pessoas.push(`<button type="button" class="cel-livre" data-reservar="${esc(chave(iso, loc.id, t.inicio, t.fim))}" ${passou ? 'disabled' : ''}>${passou ? '—' : 'livre'}</button>`);
@@ -656,6 +795,27 @@
       <span>Presenças registradas: <strong>${presencas}</strong></span>
       ${busca ? `<span>“${esc(S.busca.trim())}”: <strong>${achados}</strong> turno${achados === 1 ? '' : 's'}</span>` : ''}`;
     renderFotosCoord();
+  }
+
+  /* ---------- dias e turnos fechados (só coordenação) ---------- */
+  function renderFechamentos() {
+    const box = $('#fechamentos-lista');
+    const lista = [...S.bloqueios].sort((a, b) => a.data.localeCompare(b.data) || ordemBloqueio(a, b)
+      || String(a.local || '').localeCompare(String(b.local || '')) || String(a.hora_inicio || '').localeCompare(String(b.hora_inicio || '')));
+    const html = !lista.length
+      ? '<p class="nota fech-vazio">Nenhum dia ou turno fechado. Quando um brinquedo não for funcionar, toque em <strong>Fechar dia ou turno</strong>.</p>'
+      : `<ul class="fech-lista">${lista.map((b) => {
+          const n = S.escalas.filter((e) => bloqueioCobre(b, e.data, e.local, e.hora_inicio, e.hora_fim)).length;
+          return `
+            <li>
+              <span class="fech-txt">
+                <strong>${esc(descBloqueio(b))}</strong>
+                <span class="fech-det">${b.motivo ? `${esc(b.motivo)} · ` : ''}${n ? `${n} pessoa${n > 1 ? 's' : ''} inscrita${n > 1 ? 's' : ''}` : 'ninguém inscrito'}</span>
+              </span>
+              <button type="button" class="btn btn-sec btn-sm" data-reabrir="${esc(b.id)}">Reabrir</button>
+            </li>`;
+        }).join('')}</ul>`;
+    if (box.dataset.html !== html) { box.innerHTML = html; box.dataset.html = html; }
   }
 
   /* ---------- aba No local (registrar presença) ---------- */
@@ -705,6 +865,7 @@
         const meu = ehMeu(e);
         let acao;
         if (st.cod === 'presente') acao = `<span class="chip chip-presente">${esc(st.txt)}</span>${meu ? `<button type="button" class="btn-link pres-ver" data-ver-foto="${esc(e.id)}">Ver minha foto</button>` : ''}`;
+        else if (st.cod === 'fechado') acao = '<span class="chip chip-fechado">Turno fechado</span>';
         else if (st.podeRegistrar) acao = `<button type="button" class="btn btn-ok btn-camera" data-checkin="${esc(e.id)}" aria-label="${esc(`Tirar foto de presença: ${e.nome}, ${loc.nome}, ${e.hora_inicio} às ${e.hora_fim}`)}">${ICO_CAMERA}<span>Tirar foto</span></button>`;
         else if (st.cod === 'agendado') acao = `<span class="pres-abre">Abre às ${horaDe(faixa(e.data, e.hora_inicio, e.hora_fim)[0] - ANTEC)}</span>`;
         else acao = '<span class="chip chip-faltou">Sem registro</span>';
@@ -801,18 +962,49 @@
   });
   modal.addEventListener('click', (ev) => {
     if (ev.target === modal) return fecharModal(); // clique fora
+    const v = ev.target.closest('[data-ver-pin]');
+    if (v) { // mostrar / esconder os números do PIN
+      const inp = v.parentElement.querySelector('input');
+      const mostrando = !inp.classList.toggle('pin-oculto');
+      v.textContent = mostrando ? 'Esconder' : 'Mostrar';
+      v.setAttribute('aria-pressed', String(mostrando));
+      inp.focus();
+      return;
+    }
     const b = ev.target.closest('[data-fechar]');
     if (b) fecharModal();
+  });
+  // Campos de PIN: só números, até o tamanho do campo
+  modal.addEventListener('input', (ev) => {
+    const t = ev.target;
+    if (t.name !== 'pin') return;
+    const v = t.value.replace(/\D/g, '').slice(0, t.maxLength > 0 ? t.maxLength : 12);
+    if (v !== t.value) t.value = v;
   });
 
   const resumoHtml = (loc, iso, ini, fim) =>
     `<p class="modal-resumo"><span class="tag" style="--cor:${esc(loc.cor)}">${esc(loc.nome)}</span><span>${esc(dataLonga(iso))} · <strong>${hm(ini)}–${hm(fim)}</strong></span></p>`;
 
+  // Campo de PIN escondido (bolinhas), com botão para mostrar os números.
+  // É um campo de texto (não de senha) para o celular não oferecer senha salva de outra pessoa.
   const campoPin = (rotulo, ajuda) => `
-    <label class="campo campo-pin">${rotulo}
-      <input name="pin" type="password" inputmode="numeric" autocomplete="off" maxlength="12" required placeholder="••••">
+    <div class="campo campo-pin">
+      <label for="campo-pin">${rotulo}</label>
+      <div class="pin-linha">
+        <input id="campo-pin" name="pin" type="text" class="pin-oculto" inputmode="numeric" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" maxlength="12" required placeholder="••••">
+        <button type="button" class="pin-ver" data-ver-pin aria-pressed="false" aria-controls="campo-pin">Mostrar</button>
+      </div>
       ${ajuda ? `<small>${ajuda}</small>` : ''}
-    </label>`;
+    </div>`;
+
+  // Mensagem de PIN errado com a conferência do turno (às vezes a pessoa tocou no nome de outra)
+  function msgPin(r, e) {
+    const m = msgErro(r);
+    if (!r || r.codigo !== 'pin_errado' || !e) return m;
+    const outro = S.meuNome && normaliza(S.meuNome) !== normaliza(e.nome)
+      ? ` Neste celular está salvo o nome ${S.meuNome}: confira se tocou no turno certo.` : '';
+    return `${m} Este turno é de ${e.nome}.${outro}`;
+  }
 
   function erroNoForm(form, msg) {
     const el = form.querySelector('.erro-msg');
@@ -850,10 +1042,11 @@
           <small>Só os números. Quem é da SURG (sem matrícula da Prefeitura) digita <strong>SURG</strong>. Cada pessoa pode escolher turnos em até ${MAX_DIAS} dia${MAX_DIAS > 1 ? 's' : ''}.</small>
         </label>
         <p class="ajuda aviso-surg"${S.minhaMatricula === MATRICULA_SURG ? '' : ' hidden'}>SURG: use sempre o mesmo PIN e o mesmo nome. É o PIN que identifica você.</p>
-        <label class="campo campo-pin">Crie um PIN de 4 números
-          <input name="pin" type="text" inputmode="numeric" pattern="[0-9]{4}" autocomplete="off" required placeholder="0000">
+        <label class="campo campo-pin">PIN de 4 números
+          <input name="pin" type="text" inputmode="numeric" maxlength="4" autocomplete="off" autocorrect="off" spellcheck="false" required placeholder="0000">
+          <small><strong>Já tem turno?</strong> Use o mesmo PIN de antes. <strong>Primeira vez?</strong> Crie 4 números fáceis de lembrar.</small>
         </label>
-        <p class="ajuda">Guarde esse PIN: ele é pedido para trocar, cancelar e registrar presença. Use o mesmo em todos os seus turnos. Cada pessoa tem um PIN diferente: se alguém já usa esses números, o site pede outros.</p>
+        <p class="ajuda">O PIN é pedido para registrar presença, trocar e cancelar. Cada pessoa tem um PIN só, diferente do das outras: se alguém já usa esses números, o site pede outros.${ehCoord() ? ' <strong>Coordenação:</strong> se a pessoa já tem PIN e você não sabe, pode criar outro; o antigo continua valendo.' : ''}</p>
         <p class="ajuda"><strong>Trocar ou cancelar: só até ${PRAZO_H} horas antes do turno.</strong> Depois disso, fale com a coordenação.</p>
         <div class="modal-acoes">
           <button type="button" class="btn btn-sec" data-fechar>Voltar</button>
@@ -861,7 +1054,6 @@
         </div>
       </form>`, (el) => {
       const form = el.querySelector('form');
-      form.pin.addEventListener('input', () => { form.pin.value = form.pin.value.replace(/\D/g, '').slice(0, 4); });
       const avisoSurg = el.querySelector('.aviso-surg');
       form.matricula.addEventListener('input', () => { avisoSurg.hidden = limpaMatricula(form.matricula.value) !== MATRICULA_SURG; });
       form.addEventListener('submit', async (ev) => {
@@ -875,15 +1067,33 @@
         erroNoForm(form, '');
         const btn = form.querySelector('[type=submit]');
         ocupado(btn, 'Salvando…');
-        const r = await api.reservar({ data, local, inicio: ini, fim, nome, matricula, pin, vagas: loc.vagas });
+        const coord = ehCoord();
+        const r = await api.reservar({ data, local, inicio: ini, fim, nome, matricula, pin, vagas: loc.vagas, token: coord ? S.coord.token : null });
         ocupado(btn, null);
         if (!r || !r.ok) { erroNoForm(form, msgErro(r)); await recarregar(); return; }
-        lembrarNome(nome, matricula);
-        fecharModal();
-        toast(`Pronto! ${loc.nome}, ${dataCurta(data)}, ${ini}–${fim} é seu.`);
+        if (!coord) lembrarNome(nome, r.matricula || matricula); // a coordenação inscreve outras pessoas
+        modalPronto({ loc, data, ini, fim, nome, pin, matricula: r.matricula, coord });
         await recarregar();
       });
     });
+  }
+
+  // Depois de escolher: mostra o PIN em destaque, para a pessoa anotar.
+  function modalPronto(x) {
+    abrirModal(`
+      <div class="pronto">
+        <h2 id="modal-titulo">${x.coord ? 'Pronto! Inscrição feita.' : 'Pronto! O horário é seu.'}</h2>
+        ${resumoHtml(x.loc, x.data, x.ini, x.fim)}
+        <p class="checkin-nome">${esc(x.nome)}</p>
+        <div class="pin-grande" aria-label="${esc(`PIN ${x.pin.split('').join(' ')}`)}">
+          <span>${x.coord ? 'PIN da pessoa' : 'Seu PIN'}</span>
+          <strong>${x.pin.split('').map((d) => `<span>${esc(d)}</span>`).join('')}</strong>
+        </div>
+        <p class="ajuda">${x.coord ? 'Passe esse PIN para a pessoa. Ela usa o mesmo PIN em todos os turnos dela.'
+          : '<strong>Anote ou tire um print desta tela.</strong> O PIN é pedido para registrar presença, trocar ou cancelar. Use o mesmo PIN em todos os seus turnos.'}</p>
+        ${x.matricula ? `<p class="nota">Este turno ficou junto com os outros ${x.coord ? 'da pessoa' : 'seus'}, na matrícula ${esc(x.matricula)}, usada nas inscrições anteriores.</p>` : ''}
+        <div class="modal-acoes"><button type="button" class="btn btn-pri" data-fechar>Entendi</button></div>
+      </div>`);
   }
 
   /* ---------- detalhes do turno ---------- */
@@ -893,20 +1103,27 @@
     const loc = localPorId(e.local);
     const st = statusDe(e);
     const ck = S.ckPorEscala.get(id);
-    const travado = ck || noPrazoFinal(e);
+    const bloq = bloqueioDoTurno(e);
+    const travado = ck || (noPrazoFinal(e) && !bloq);
+    const nota = ck ? 'Presença já registrada: troca e cancelamento só com a coordenação.'
+      : bloq ? 'Turno fechado: dá para trocar ou cancelar a qualquer momento.'
+      : travado ? `Faltam menos de ${PRAZO_H} horas para este turno: troca e cancelamento só com a coordenação.`
+      : `Dá para trocar ou cancelar até ${PRAZO_H} horas antes do turno.`;
     abrirModal(`<div class="detalhe">
       <h2 id="modal-titulo">${esc(e.nome)}</h2>
       ${resumoHtml(loc, e.data, e.hora_inicio, e.hora_fim)}
       <p><span class="chip chip-${st.cod}">${esc(st.txt)}</span></p>
       ${ck ? `<p class="registro-ok">Presença registrada às <strong>${horaDe(ck.criado_em)}</strong> de ${ddmm(isoDeTs(ck.criado_em))}, com foto.</p>` : ''}
+      ${bloq && !ck ? `<p class="aviso-fechado">${ICO_CADEADO}<span>A coordenação fechou este turno${esc(comMotivo(bloq))}: o brinquedo não vai funcionar nesse horário. Você pode cancelar ou trocar por outro horário.</span></p>` : ''}
       <div class="acoes-col">
         ${st.podeRegistrar ? `<button type="button" class="btn btn-ok" data-ir="checkin">${ICO_CAMERA}<span>Estou no local · tirar foto</span></button>` : ''}
         ${ck ? '<button type="button" class="btn btn-sec" data-ir="foto">Ver foto de presença</button>' : ''}
         <div class="acoes-lin">
-          <button type="button" class="btn btn-sec" data-ir="editar">Editar</button>
+          <button type="button" class="btn btn-sec" data-ir="editar">${bloq ? 'Trocar' : 'Editar'}</button>
           <button type="button" class="btn btn-perigo" data-ir="cancelar">Cancelar turno</button>
         </div>
-        ${travado ? `<p class="nota">${ck ? 'Presença já registrada' : `Faltam menos de ${PRAZO_H} horas para este turno`}: troca e cancelamento só com a coordenação.</p>` : `<p class="nota">Dá para trocar ou cancelar até ${PRAZO_H} horas antes do turno.</p>`}
+        <p class="nota">${nota}</p>
+        ${ehCoord() ? '<button type="button" class="btn btn-sec" data-ir="pin">Trocar o PIN desta pessoa (coordenação)</button>' : ''}
         <button type="button" class="btn btn-sec" data-fechar>Fechar</button>
       </div></div>`, (el) => {
       el.querySelector('.detalhe').addEventListener('click', (ev) => {
@@ -916,6 +1133,54 @@
         if (b.dataset.ir === 'foto') modalVerFoto(id);
         if (b.dataset.ir === 'editar') modalEditar(id);
         if (b.dataset.ir === 'cancelar') modalCancelar(id);
+        if (b.dataset.ir === 'pin') modalTrocarPin(id);
+      });
+    }, id);
+  }
+
+  /* ---------- coordenação: trocar o PIN de quem esqueceu ---------- */
+  function modalTrocarPin(id) {
+    const e = S.porId.get(id);
+    if (!e) return toast('Esse turno não existe mais.', true);
+    if (!ehCoord()) return modalCoordenacao();
+    const sorteia = () => String(Math.floor(Math.random() * 10000)).padStart(4, '0');
+    abrirModal(`
+      <form novalidate>
+        <h2 id="modal-titulo">Trocar o PIN de ${esc(e.nome)}</h2>
+        <p class="ajuda" style="margin-top:0">Para quem esqueceu o PIN. O PIN novo vale para <strong>todos os turnos</strong> dessa pessoa e o antigo deixa de valer.</p>
+        <div class="erro-msg" hidden></div>
+        <label class="campo campo-pin">PIN novo (4 números)
+          <input name="pin" type="text" inputmode="numeric" maxlength="4" autocomplete="off" autocorrect="off" spellcheck="false" required value="${sorteia()}">
+          <small>Já vem um número sorteado. Pode trocar por outro que a pessoa prefira.</small>
+        </label>
+        <div class="modal-acoes">
+          <button type="button" class="btn btn-sec" data-voltar>Voltar</button>
+          <button type="submit" class="btn btn-pri">Trocar o PIN</button>
+        </div>
+      </form>`, (el) => {
+      const form = el.querySelector('form');
+      form.querySelector('[data-voltar]').addEventListener('click', () => modalDetalhe(id));
+      form.addEventListener('submit', async (ev) => {
+        ev.preventDefault();
+        const pin = form.pin.value.trim();
+        if (!/^\d{4}$/.test(pin)) return erroNoForm(form, 'O PIN precisa ter exatamente 4 números.');
+        erroNoForm(form, '');
+        const btn = form.querySelector('[type=submit]');
+        ocupado(btn, 'Trocando…');
+        const r = await api.redefinirPin(S.coord.token, id, pin);
+        ocupado(btn, null);
+        if (!r || !r.ok) {
+          if (r && r.codigo === 'sessao') return sairCoordenacao('expirou');
+          return erroNoForm(form, msgErro(r));
+        }
+        abrirModal(`
+          <div class="pronto">
+            <h2 id="modal-titulo">PIN trocado</h2>
+            <p class="checkin-nome">${esc(r.nome || e.nome)}</p>
+            <div class="pin-grande" aria-label="${esc(`PIN novo ${pin.split('').join(' ')}`)}"><span>PIN novo</span><strong>${pin.split('').map((d) => `<span>${d}</span>`).join('')}</strong></div>
+            <p class="ajuda">Vale para ${r.turnos} turno${r.turnos > 1 ? 's' : ''}${r.dias ? ` (${esc(r.dias)})` : ''}. Passe o PIN novo para a pessoa.</p>
+            <div class="modal-acoes"><button type="button" class="btn btn-pri" data-fechar>Pronto</button></div>
+          </div>`);
       });
     }, id);
   }
@@ -945,7 +1210,7 @@
         <label class="campo">Horário
           <select name="turno"></select>
         </label>
-        ${campoPin('Seu PIN', 'A senha de 4 números que você criou ao escolher o turno.')}
+        ${campoPin('Seu PIN', 'Os 4 números que você usa nos seus turnos.')}
         <div class="modal-acoes">
           <button type="button" class="btn btn-sec" data-voltar>Voltar</button>
           <button type="submit" class="btn btn-pri">Salvar alterações</button>
@@ -965,11 +1230,14 @@
           const outros = (S.porSlot.get(chave(d, l, t.inicio, t.fim)) || []).filter((x) => x.id !== id);
           const cheio = outros.length >= (loc.vagas || 1);
           const passou = terminou(d, t.inicio, t.fim);
-          const extra = atual ? ' · atual' : cheio ? ` · ocupado (${outros.map((x) => x.nome.split(' ')[0]).join(', ')})` : passou ? ' · encerrado' : ' · livre';
-          return `<option value="${t.inicio}|${t.fim}"${!atual && (cheio || passou) ? ' disabled' : ''}>${t.inicio}–${t.fim}${esc(extra)}</option>`;
+          const fech = fechamento(d, l, t.inicio, t.fim);
+          const extra = atual ? (fech ? ' · atual (fechado)' : ' · atual') : fech ? ' · fechado' : cheio ? ` · ocupado (${outros.map((x) => x.nome.split(' ')[0]).join(', ')})` : passou ? ' · encerrado' : ' · livre';
+          return `<option value="${t.inicio}|${t.fim}"${!atual && (fech || cheio || passou) ? ' disabled' : ''}>${t.inicio}–${t.fim}${esc(extra)}</option>`;
         }).join('') || '<option value="">Sem horários nesse local</option>';
+        const atualFechado = !!bloqueioDoTurno(e) && d === e.data && l === e.local;
         const alvo = [...form.turno.options].find((o) => o.value === atualSel && !o.disabled)
-          || [...form.turno.options].find((o) => o.value === `${e.hora_inicio}|${e.hora_fim}` && !o.disabled)
+          || (!atualFechado && [...form.turno.options].find((o) => o.value === `${e.hora_inicio}|${e.hora_fim}` && !o.disabled))
+          || [...form.turno.options].find((o) => !o.disabled && !/fechado/.test(o.textContent))
           || [...form.turno.options].find((o) => !o.disabled);
         if (alvo) alvo.selected = true;
       }
@@ -991,7 +1259,7 @@
         const loc = localPorId(form.local.value);
         const r = await api.editar(id, pin, { data: form.data.value, local: form.local.value, inicio: ini, fim, nome, vagas: loc.vagas || 1 });
         ocupado(btn, null);
-        if (!r || !r.ok) { erroNoForm(form, msgErro(r)); return; }
+        if (!r || !r.ok) { erroNoForm(form, msgPin(r, e)); return; }
         if (r.papel !== 'admin') lembrarNome(nome);
         fecharModal();
         toast('Turno atualizado.');
@@ -1011,7 +1279,7 @@
         ${resumoHtml(loc, e.data, e.hora_inicio, e.hora_fim)}
         <p class="ajuda" style="margin-top:0">O horário volta a ficar livre para outra pessoa.</p>
         <div class="erro-msg" hidden></div>
-        ${campoPin('Seu PIN', 'A senha de 4 números que você criou ao escolher o turno.')}
+        ${campoPin('Seu PIN', 'Os 4 números que você usa nos seus turnos.')}
         <div class="modal-acoes">
           <button type="button" class="btn btn-sec" data-voltar>Voltar</button>
           <button type="submit" class="btn btn-perigo">Cancelar turno</button>
@@ -1027,7 +1295,7 @@
         ocupado(btn, 'Cancelando…');
         const r = await api.cancelar(id, pin);
         ocupado(btn, null);
-        if (!r || !r.ok) { erroNoForm(form, msgErro(r)); return; }
+        if (!r || !r.ok) { erroNoForm(form, msgPin(r, e)); return; }
         S.modalId = null;
         fecharModal();
         toast('Turno cancelado. O horário está livre de novo.');
@@ -1052,7 +1320,7 @@
         <div class="erro-msg" hidden></div>
 
         <form class="passo" data-passo="pin" novalidate>
-          ${campoPin('Seu PIN', 'A senha de 4 números que você criou ao escolher o turno.')}
+          ${campoPin('Seu PIN', 'Os 4 números que você usa nos seus turnos.')}
           <p class="ajuda">Depois, a câmera abre para você tirar a foto na hora. O celular pode perguntar sobre a <strong>câmera</strong> e a <strong>localização</strong>: toque em <strong>Permitir</strong> nas duas.</p>
           <div class="modal-acoes">
             <button type="button" class="btn btn-sec" data-fechar>Voltar</button>
@@ -1183,7 +1451,6 @@
         passo('conferir');
       }
 
-      form.pin.addEventListener('input', () => { form.pin.value = form.pin.value.replace(/\D/g, '').slice(0, 12); });
       form.addEventListener('submit', async (ev) => {
         ev.preventDefault();
         const v = form.pin.value.trim();
@@ -1193,7 +1460,7 @@
         ocupado(btn, 'Conferindo…');
         const r = await api.conferirCheckin(id, v);
         ocupado(btn, null);
-        if (!r || !r.ok) return erroNoForm(box, msgErro(r));
+        if (!r || !r.ok) return erroNoForm(box, msgPin(r, e));
         pin = v; info = r; offset = (Number(r.agora) || Date.now()) - Date.now();
         passo('camera');
         ligar();
@@ -1237,7 +1504,7 @@
         ocupado(btn, 'Enviando…');
         const r = await api.checkin(id, pin, pronta);
         ocupado(btn, null);
-        if (!r || !r.ok) return erroNoForm(box, msgErro(r));
+        if (!r || !r.ok) return erroNoForm(box, msgPin(r, e));
         fecharModal();
         toast(`Presença registrada às ${horaDe(r.criado_em || Date.now() + offset)}. A foto foi enviada para a coordenação. Bom trabalho!`);
         await recarregar();
@@ -1260,7 +1527,7 @@
         <div class="erro-msg" hidden></div>
         <form class="foto-pin" novalidate${coord ? ' hidden' : ''}>
           <p class="ajuda" style="margin-top:0">Só você e a coordenação veem esta foto.</p>
-          ${campoPin('Seu PIN', 'A senha de 4 números que você criou ao escolher o turno.')}
+          ${campoPin('Seu PIN', 'Os 4 números que você usa nos seus turnos.')}
           <div class="modal-acoes"><button type="submit" class="btn btn-pri">Ver foto</button></div>
         </form>
         <p class="nota foto-espera"${coord ? '' : ' hidden'}>Abrindo a foto…</p>
@@ -1282,7 +1549,7 @@
         espera.hidden = true;
         if (!r || !r.ok) {
           if (r && r.codigo === 'sessao') { sairCoordenacao('expirou'); form.hidden = false; }
-          return erroNoForm(box, msgErro(r));
+          return erroNoForm(box, msgPin(r, e));
         }
         fig.querySelector('img').src = r.foto;
         const st = situacaoLocal(r.lat, r.lng, r.precisao_m);
@@ -1291,7 +1558,6 @@
           ${st.tem ? `<span class="loc-detalhe">${r.endereco ? esc(r.endereco) + ' · ' : ''}precisão de ${Math.round(+r.precisao_m || 0)} m · <a href="${linkMapa(r.lat, r.lng)}" target="_blank" rel="noopener">ver no mapa</a></span>` : ''}`;
         fig.hidden = false; form.hidden = true;
       }
-      form.pin.addEventListener('input', () => { form.pin.value = form.pin.value.replace(/\D/g, '').slice(0, 12); });
       form.addEventListener('submit', (ev) => {
         ev.preventDefault();
         const v = form.pin.value.trim();
@@ -1317,7 +1583,6 @@
         </div>
       </form>`, (el) => {
       const form = el.querySelector('form');
-      form.pin.addEventListener('input', () => { form.pin.value = form.pin.value.replace(/\D/g, '').slice(0, 12); });
       form.addEventListener('submit', async (ev) => {
         ev.preventDefault();
         const pin = form.pin.value.trim();
@@ -1344,6 +1609,102 @@
     toast(motivo === 'expirou' ? 'O acesso da coordenação expirou. Entre de novo.' : 'Você saiu do acesso da coordenação.', motivo === 'expirou');
   }
 
+  /* ---------- coordenação: fechar dia ou turno (brinquedo não vai funcionar) ---------- */
+  function modalFechar(isoInicial) {
+    if (!ehCoord()) return modalCoordenacao();
+    const hoje = hojeIso();
+    const diaPadrao = S.dias.includes(isoInicial) ? isoInicial : (S.dias.find((d) => d >= hoje) || S.dias[0]);
+    abrirModal(`
+      <form novalidate>
+        <h2 id="modal-titulo">Fechar dia ou turno</h2>
+        <p class="ajuda" style="margin-top:0">Para quando o brinquedo não vai funcionar. Ninguém consegue escolher o horário fechado. Quem já estava inscrito continua na escala, com o aviso, e pode cancelar ou trocar sem o prazo de ${PRAZO_H} horas.</p>
+        <div class="erro-msg" hidden></div>
+        <label class="campo">Dia
+          <select name="data">${S.dias.map((d) => `<option value="${d}"${d === diaPadrao ? ' selected' : ''}>${esc(dataCurta(d))}${d === hoje ? ' (hoje)' : ''}</option>`).join('')}</select>
+        </label>
+        <div class="linha-2">
+          <label class="campo">Brinquedo
+            <select name="local"><option value="">Os dois</option>${LOCAIS.map((l) => `<option value="${esc(l.id)}">${esc(l.nome)}</option>`).join('')}</select>
+          </label>
+          <label class="campo">Horário
+            <select name="turno"></select>
+          </label>
+        </div>
+        <label class="campo">Motivo <small>(opcional, aparece para todos)</small>
+          <input name="motivo" maxlength="80" autocomplete="off" placeholder="Ex.: manutenção, chuva">
+        </label>
+        <div class="fech-afetados" aria-live="polite"></div>
+        <div class="modal-acoes">
+          <button type="button" class="btn btn-sec" data-fechar>Voltar</button>
+          <button type="submit" class="btn btn-perigo">${ICO_CADEADO}<span>Fechar</span></button>
+        </div>
+      </form>`, (el) => {
+      const form = el.querySelector('form');
+      const afetados = el.querySelector('.fech-afetados');
+      const btn = form.querySelector('[type=submit]');
+      const escolha = () => {
+        const [ini, fim] = (form.turno.value || '').split('|');
+        return { data: form.data.value, local: form.local.value || null, inicio: ini || null, fim: fim || null, motivo: limpaNome(form.motivo.value) };
+      };
+      function atualizar() {
+        const x = escolha();
+        const b = { data: x.data, local: x.local, hora_inicio: x.inicio, hora_fim: x.fim };
+        const pessoas = S.escalas.filter((e) => bloqueioCobre(b, e.data, e.local, e.hora_inicio, e.hora_fim))
+          .sort((p, q) => (p.hora_inicio + p.local).localeCompare(q.hora_inicio + q.local));
+        const ja = (S.bloqPorDia.get(x.data) || []).find((y) => (y.local || null) === x.local && (y.hora_inicio ? hm(y.hora_inicio) : null) === x.inicio);
+        afetados.innerHTML = (ja ? `<p class="nota">Isso já está fechado${esc(comMotivo(ja))}. Fechar de novo só troca o motivo.</p>` : '')
+          + (pessoas.length
+            ? `<p class="aviso-fechado">${ICO_CADEADO}<span><strong>${pessoas.length} pessoa${pessoas.length > 1 ? 's' : ''} já inscrita${pessoas.length > 1 ? 's' : ''}:</strong> ${pessoas.map((e) => esc(`${e.nome} (${nomeLocal(e.local)}, ${e.hora_inicio})`)).join('; ')}. Elas continuam na escala com o aviso de turno fechado. Avise essas pessoas.</span></p>`
+            : '<p class="nota">Ninguém inscrito nesse horário.</p>');
+        if (!btn.disabled) { delete btn.dataset.txt; btn.querySelector('span').textContent = pessoas.length ? 'Fechar mesmo assim' : 'Fechar'; }
+      }
+      function preencherTurnos() {
+        const d = form.data.value;
+        const locs = form.local.value ? [localPorId(form.local.value)] : LOCAIS;
+        const vistos = new Map();
+        for (const l of locs) for (const t of turnosDe(l, d)) vistos.set(`${t.inicio}|${t.fim}`, t);
+        const atual = form.turno.value;
+        form.turno.innerHTML = '<option value="">O dia todo</option>' + [...vistos.values()].sort((a, b) => a.inicio.localeCompare(b.inicio))
+          .map((t) => `<option value="${t.inicio}|${t.fim}"${`${t.inicio}|${t.fim}` === atual ? ' selected' : ''}>${t.inicio}–${t.fim}</option>`).join('');
+        atualizar();
+      }
+      preencherTurnos();
+      form.data.addEventListener('change', preencherTurnos);
+      form.local.addEventListener('change', preencherTurnos);
+      form.turno.addEventListener('change', atualizar);
+      form.addEventListener('submit', async (ev) => {
+        ev.preventDefault();
+        const x = escolha();
+        if (!x.data) return erroNoForm(form, 'Escolha o dia.');
+        erroNoForm(form, '');
+        ocupado(btn, 'Fechando…');
+        const r = await api.fecharTurnos(S.coord.token, x);
+        ocupado(btn, null);
+        if (!r || !r.ok) {
+          if (r && r.codigo === 'sessao') { fecharModal(); return sairCoordenacao('expirou'); }
+          return erroNoForm(form, msgErro(r));
+        }
+        fecharModal();
+        const n = +r.inscritos || 0;
+        toast(`Fechado: ${descBloqueio({ data: x.data, local: x.local, hora_inicio: x.inicio, hora_fim: x.fim })}.${n ? ` Avise ${n === 1 ? 'a pessoa inscrita' : `as ${n} pessoas inscritas`}.` : ''}`);
+        await recarregar();
+      });
+    });
+  }
+  async function reabrir(id, btn) {
+    if (!ehCoord()) return modalCoordenacao();
+    const b = S.bloqueios.find((x) => x.id === id);
+    ocupado(btn, 'Reabrindo…');
+    const r = await api.reabrirTurnos(S.coord.token, id);
+    ocupado(btn, null);
+    if (!r || !r.ok) {
+      if (r && r.codigo === 'sessao') return sairCoordenacao('expirou');
+      return toast(msgErro(r), true);
+    }
+    toast(b ? `Reaberto: ${descBloqueio(b)}.` : 'Reaberto.');
+    await recarregar();
+  }
+
   /* ---------- planilha (coordenação) ---------- */
   async function baixarPlanilha(btn) {
     if (!ehCoord()) return modalCoordenacao();
@@ -1358,7 +1719,8 @@
     const linhas = [['Data', 'Dia', 'Brinquedo', 'Início', 'Fim', 'Nome', 'Matrícula', 'Presença', 'Local da foto', 'Situação do local', 'Distância do local da escala (m)', 'GPS', 'Mapa']];
     for (const x of r.linhas || []) {
       const fim = faixa(x.data, x.inicio, x.fim)[1];
-      const pres = x.presenca_em ? `${ddmm(isoDeTs(x.presenca_em))} ${horaDe(x.presenca_em)}` : fim <= Date.now() ? 'sem registro' : 'agendado';
+      const pres = x.presenca_em ? `${ddmm(isoDeTs(x.presenca_em))} ${horaDe(x.presenca_em)}`
+        : fechamento(x.data, x.local, x.inicio, x.fim) ? 'turno fechado' : fim <= Date.now() ? 'sem registro' : 'agendado';
       const st = x.presenca_em ? situacaoLocal(x.lat, x.lng, x.precisao_m) : null;
       linhas.push([ddmmaaaa(x.data), SEM_LONGO[dUTC(x.data).getUTCDay()], nomeLocal(x.local), x.inicio, x.fim, x.nome, x.matricula || '', pres,
         (st && st.tem && x.endereco) || '', st ? textoSituacao(st) : '', st && st.dist != null ? Math.round(st.dist) : '',
@@ -1436,6 +1798,10 @@
       if (!slots.length) continue;
       linhas.push(`*${loc.nome}*`);
       for (const s of slots) {
+        if (s.fechado) {
+          linhas.push(`${s.inicio}–${s.fim} · FECHADO${s.fechado.motivo ? ` (${s.fechado.motivo})` : ''}${s.ocupantes.length ? ` · ${s.ocupantes.map((e) => e.nome).join(', ')}` : ''}`);
+          continue;
+        }
         const nomes = s.ocupantes.map((e) => e.nome);
         for (let i = nomes.length; i < s.vagas; i++) nomes.push('(livre)');
         linhas.push(`${s.inicio}–${s.fim} · ${nomes.join(', ')}`);
@@ -1490,6 +1856,7 @@
         const d = await api.carregar();
         S.escalas = d.escalas || [];
         S.checkins = d.checkins || [];
+        S.bloqueios = d.bloqueios || [];
         indexar();
         const primeira = !S.carregado;
         S.carregado = true;
@@ -1564,6 +1931,8 @@
     if (t.closest('[data-coord]')) return modalCoordenacao();
     if (t.closest('[data-sair-coord]')) return sairCoordenacao();
     if ((b = t.closest('[data-csv]'))) return baixarPlanilha(b);
+    if ((b = t.closest('[data-bloquear]'))) return modalFechar(b.dataset.bloquear || S.dia);
+    if ((b = t.closest('[data-reabrir]'))) return reabrir(b.dataset.reabrir, b);
     if (t.closest('[data-compartilhar]')) return compartilharDia();
     if (t.closest('[data-esquecer]')) { S.meuNome = ''; S.minhaMatricula = ''; try { localStorage.removeItem(KEY_MAT); } catch (e) { /* */ } try { localStorage.removeItem(KEY_NOME); } catch (e) { /* */ } return renderEscala(); }
     if (t.closest('[data-limpar-teste]')) {

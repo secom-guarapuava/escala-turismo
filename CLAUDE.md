@@ -21,7 +21,8 @@ style.css           visual
 app.js              lógica; duas camadas de dados com as mesmas regras:
                     apiSupabase() (online) e apiLocal() (modo teste, localStorage)
 config.js           período, dias, turnos, locais, vagas, chave do Supabase
-supabase/setup.sql  tabelas, RLS, funções RPC, fotos privadas, sessões da coordenação, tempo real
+supabase/setup.sql  tabelas, RLS, funções RPC, fotos privadas, sessões da coordenação, dias/turnos fechados, tempo real
+supabase/diagnostico-pin.sql  consulta só de leitura: quem pode estar com problema de PIN
 README.md           guia de configuração e uso
 ```
 
@@ -29,7 +30,7 @@ Sem build, sem dependências: HTML/CSS/JS puros + `@supabase/supabase-js@2` via 
 
 ## Regras que não podem quebrar
 
-- **Gravação só pelas funções RPC.** O site só lê `escalas` e `checkins` (este só com `id`, `escala_id`, `criado_em`). Toda escrita e toda leitura sensível passam pelas funções SECURITY DEFINER (`reservar_turno`, `editar_turno`, `cancelar_turno`, `conferir_checkin`, `registrar_checkin`, `foto_presenca`, `entrar_coordenacao`, `sair_coordenacao`, `fotos_do_dia`, `lista_coordenacao`), que conferem PIN ou acesso da coordenação. Nunca crie policy de insert/update/delete para `anon`.
+- **Gravação só pelas funções RPC.** O site só lê `escalas` e `checkins` (este só com `id`, `escala_id`, `criado_em`). Toda escrita e toda leitura sensível passam pelas funções SECURITY DEFINER (`reservar_turno`, `editar_turno`, `cancelar_turno`, `conferir_checkin`, `registrar_checkin`, `foto_presenca`, `entrar_coordenacao`, `sair_coordenacao`, `fotos_do_dia`, `lista_coordenacao`, `fechar_turnos`, `reabrir_turnos`, `redefinir_pin`), que conferem PIN ou acesso da coordenação. Nunca crie policy de insert/update/delete para `anon`. `bloqueios` (dias e turnos fechados) é público só para leitura.
 - `escala_pins`, `pin_tentativas`, `app_config`, `checkin_fotos`, `sessoes_coordenacao` e `admin_tentativas` ficam **sem policy de propósito** (fechadas ao público). Os avisos do Supabase Advisors sobre isso e sobre "security definer executável por anon" são esperados.
 - **Fotos de presença são privadas.** Ficam em `checkin_fotos` (JPG em base64, já com a marca d'água), nunca no Storage e nunca na publicação de tempo real. Só a própria pessoa (PIN do turno) e a coordenação veem. O bucket antigo `checkins` do Storage fica privado e sem upload.
 - **Para onde vai a foto**: `registrar_checkin` grava em `checkin_fotos`; a coordenação vê em Visão geral → Fotos de presença (agrupadas pelo DIA DO TURNO); a pessoa vê em No local → Ver minha foto (com o PIN). O "Testar a câmera agora" não grava nada.
@@ -52,7 +53,11 @@ Sem build, sem dependências: HTML/CSS/JS puros + `@supabase/supabase-js@2` via 
 - Matrícula obrigatória ao escolher turno; cada pessoa escolhe turnos em no máximo 4 dias diferentes (dois turnos no mesmo dia contam como 1 dia). A coordenação pode passar do limite ao editar.
 - **Matrícula**: só números (3 a 20; pontos, traços e espaços são ignorados). Única exceção: a palavra `SURG`, para quem é da SURG (sem matrícula da Prefeitura). Regra no banco (`reservar_turno`) e no site (`matriculaValida`).
 - **SURG**: todos usam a matrícula padrão `SURG`, digitada no próprio campo. A pessoa é identificada por `_identidade(matricula, pin_chave)`: servidor = matrícula; SURG = `SURG#` + chave do PIN. Limite de dias, conflito de horário e PIN único usam essa identidade, então duas pessoas da SURG podem estar no mesmo horário. Mesmo PIN SURG com nome diferente (sem acento/maiúsculas) é recusado. Nada disso altera dados já gravados.
-- PIN da pessoa: 4 números; a mesma pessoa usa o mesmo PIN em todos os turnos, e outra matrícula não pode escolher um PIN já usado. 5 erros seguidos bloqueiam aquele turno por 10 min.
+- PIN da pessoa: 4 números. **O PIN é da pessoa, não do turno**: `_verificar` aceita o PIN do turno ou o de outro turno da mesma matrícula (fora SURG). Matrícula que já tem turno só aceita um PIN dela em nova inscrição (`pin_outro`), senão qualquer um com a matrícula de outra pessoa criaria um PIN para mexer nos turnos dela; a coordenação (com `p_token`) pode inscrever com PIN novo. Mesmo PIN + mesmo nome (`_nome_cmp`) com outra matrícula = mesma pessoa: o turno novo fica na matrícula das inscrições anteriores (resolvia o "PIN já é usado por outra pessoa" para quem digitou a matrícula diferente). SURG com o mesmo nome e outro PIN é recusado. As checagens de dono do PIN vêm antes do limite de dias e do conflito, para não mostrar dias ou nome de outra pessoa. Outra matrícula não pode escolher um PIN já usado (fica por último). 5 erros seguidos bloqueiam aquele turno por 10 min; a mensagem (`_msg_pin_turno`, código `pin_errado`) avisa quantas tentativas faltam.
+- O campo do PIN é `type="text"` com `-webkit-text-security: disc` e botão Mostrar (não é campo de senha, para o celular não preencher senha salva de outra pessoa). Depois de escolher, o site mostra o PIN em destaque. PIN errado mostra de quem é o turno.
+- **Coordenação troca o PIN** de quem esqueceu (`redefinir_pin`): vale para todos os turnos da pessoa (mesma matrícula; SURG: mesmo PIN ou mesmo nome) e limpa o bloqueio.
+- **Fechar dia ou turno** (`bloqueios`, `fechar_turnos`/`reabrir_turnos`, só coordenação): `local` nulo = os dois brinquedos; horário nulo = o dia todo. Horário fechado não aceita inscrição nem troca para ele. Quem já estava inscrito continua (nada é apagado), aparece como "Turno fechado", pode cancelar ou trocar sem o prazo de 24 h, o turno não conta no limite de dias (`_limite_dias`) e não pede presença (a coordenação ainda pode registrar). Mesma regra no modo teste.
+- Diagnóstico só de leitura dos PINs: `supabase/diagnostico-pin.sql`.
 - PIN da coordenação: 6 a 12 números; 10 erros em 15 min bloqueiam o PIN da coordenação por 15 min (`admin_tentativas`).
 - Horário lotado não aceita mais ninguém (trava contra reserva simultânea).
 - A mesma pessoa (nome igual, sem diferenciar maiúsculas, ou mesma matrícula) não pode ter dois turnos sobrepostos.
@@ -77,7 +82,8 @@ Commit e push em `main` → o GitHub Pages atualiza em 1 a 2 minutos. Commitar e
 
 Fonte do sistema, modo claro, topo azul-escuro `#12324A`, ação azul `#1D4ED8`, destaque âmbar `#F59E0B`. Carrossel `#C2410C`, Chapéu Mexicano `#0F766E`. Pensado primeiro para celular.
 
-## Estado (27/11/2026)
+## Estado (02/12/2026)
 
 - Período 01/12 a 23/12/2026, turnos 14h–18h e 18h–22h, 4 vagas por brinquedo em cada turno (16 pessoas por dia; 8 em 01/12). Em 01/12 só há o turno 18h–22h (`turnosPorDia` no `config.js`).
 - Versão com fotos privadas, câmera ao vivo, Visão geral só da coordenação e PIN único: `setup.sql` precisa ser aplicado no SQL Editor antes de publicar o site novo.
+- v10 (02/12): PIN da pessoa, um PIN por matrícula, troca de PIN pela coordenação e dias/turnos fechados. Aplicar `setup.sql` antes de subir os arquivos. O site novo continua funcionando com o banco antigo (sem fechados) e o banco novo aceita o site antigo.

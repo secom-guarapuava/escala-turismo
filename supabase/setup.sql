@@ -1,5 +1,5 @@
 -- =====================================================================
---  ESCALA DO TURISMO — configuração do banco no Supabase
+--  ESCALA BRINQUEDOS PRAÇA 9 DE DEZEMBRO — configuração do banco no Supabase
 --
 --  Como usar:
 --    Supabase > SQL Editor > New query > cole TODO este arquivo > Run
@@ -101,6 +101,21 @@ create table if not exists public.admin_tentativas (
   bloqueado_ate timestamptz
 );
 
+-- Dias e turnos fechados pela coordenação (brinquedo parado, chuva, manutenção…).
+-- local vazio = os dois brinquedos; horário vazio = o dia todo.
+-- Fechar não apaga ninguém: quem já estava inscrito continua na escala, com o aviso.
+create table if not exists public.bloqueios (
+  id          uuid primary key default gen_random_uuid(),
+  data        date not null,
+  local       text,
+  hora_inicio time,
+  hora_fim    time,
+  motivo      text,
+  criado_em   timestamptz not null default now(),
+  constraint bloqueios_horario_ck check ((hora_inicio is null) = (hora_fim is null))
+);
+create index if not exists bloqueios_data_idx on public.bloqueios (data);
+
 -- Configurações internas (PIN da coordenação). Ninguém lê pelo site.
 create table if not exists public.app_config (
   chave text primary key,
@@ -125,6 +140,7 @@ alter table public.app_config     enable row level security;
 alter table public.checkin_fotos  enable row level security;
 alter table public.sessoes_coordenacao enable row level security;
 alter table public.admin_tentativas    enable row level security;
+alter table public.bloqueios           enable row level security;
 
 drop policy if exists "escalas_leitura_publica" on public.escalas;
 create policy "escalas_leitura_publica" on public.escalas
@@ -134,8 +150,13 @@ drop policy if exists "checkins_leitura_publica" on public.checkins;
 create policy "checkins_leitura_publica" on public.checkins
   for select to anon, authenticated using (true);
 
-revoke insert, update, delete, truncate on public.escalas, public.checkins from anon, authenticated;
-grant select on public.escalas, public.checkins to anon, authenticated;
+-- Dias e turnos fechados: todo mundo vê (o site mostra "fechado"); só a coordenação fecha.
+drop policy if exists "bloqueios_leitura_publica" on public.bloqueios;
+create policy "bloqueios_leitura_publica" on public.bloqueios
+  for select to anon, authenticated using (true);
+
+revoke insert, update, delete, truncate on public.escalas, public.checkins, public.bloqueios from anon, authenticated;
+grant select on public.escalas, public.checkins, public.bloqueios to anon, authenticated;
 revoke all on public.escala_pins, public.pin_tentativas, public.app_config from anon, authenticated;
 revoke all on public.checkin_fotos, public.sessoes_coordenacao, public.admin_tentativas from anon, authenticated;
 
@@ -177,13 +198,17 @@ $$;
 
 -- Confere o PIN. Devolve 'admin', 'dono', 'bloqueado' ou null (errado).
 -- PIN da pessoa tem 4 números; o da coordenação, de 6 a 12. Cada um tem seu limite de erros.
+-- O PIN é da PESSOA, não do turno: o PIN de qualquer turno da mesma matrícula vale para
+-- todos os turnos dela (quem criou um PIN diferente em cada turno não fica travado).
 create or replace function public._verificar(p_escala uuid, p_pin text)
 returns text language plpgsql
 set search_path = public, extensions as $$
 declare
-  v_hash text;
-  v_bloq timestamptz;
-  v_pin  text := coalesce(p_pin, '');
+  v_hash  text;
+  v_bloq  timestamptz;
+  v_pin   text := coalesce(p_pin, '');
+  v_mat   text;
+  v_chave text;
 begin
   -- PIN da coordenação: vale para qualquer turno
   if v_pin ~ '^[0-9]{6,12}$' then
@@ -212,10 +237,23 @@ begin
     return 'bloqueado';
   end if;
 
-  select pin_hash into v_hash from escala_pins where escala_id = p_escala;
+  select pin_hash, matricula into v_hash, v_mat from escala_pins where escala_id = p_escala;
   if v_pin <> '' and v_hash is not null and crypt(v_pin, v_hash) = v_hash then
     delete from pin_tentativas where escala_id = p_escala;
     return 'dono';
+  end if;
+
+  -- PIN de outro turno da mesma pessoa (mesma matrícula). Na SURG o próprio PIN já
+  -- identifica a pessoa, então não precisa.
+  if v_pin ~ '^[0-9]{4}$' and v_mat is not null and v_mat <> 'SURG' then
+    v_chave := _chave_pin(v_pin);
+    if exists (select 1 from escala_pins
+                where matricula = v_mat and escala_id <> p_escala
+                  and (pin_chave = v_chave
+                       or (pin_chave is null and crypt(v_pin, pin_hash) = pin_hash))) then
+      delete from pin_tentativas where escala_id = p_escala;
+      return 'dono';
+    end if;
   end if;
 
   insert into pin_tentativas as t (escala_id, falhas) values (p_escala, 1)
@@ -253,6 +291,57 @@ returns jsonb language sql immutable as $$
     when p_papel = 'bloqueado' then public._erro('Muitas tentativas com PIN errado. Aguarde alguns minutos ou fale com a coordenação.')
     else public._erro('PIN incorreto.')
   end
+$$;
+
+-- PIN errado num turno: explica o que fazer e avisa antes de bloquear (5 erros = 10 min).
+create or replace function public._msg_pin_turno(p_papel text, p_escala uuid, p_pin text)
+returns jsonb language plpgsql as $$
+declare
+  v_falhas int;
+  v_bloq   timestamptz;
+  v_resta  int;
+begin
+  if p_papel = 'bloqueado' then
+    return public._erro('Muitas tentativas com PIN errado. Aguarde 10 minutos e tente de novo, ou fale com a coordenação.');
+  end if;
+  if coalesce(p_pin, '') ~ '^[0-9]{6,12}$' then
+    return jsonb_build_object('ok', false, 'codigo', 'pin_errado', 'erro', 'PIN incorreto.');
+  end if;
+  if coalesce(p_pin, '') !~ '^[0-9]{4}$' then
+    return jsonb_build_object('ok', false, 'codigo', 'pin_errado',
+      'erro', 'O PIN tem 4 números. Confira e tente de novo.');
+  end if;
+  select falhas, bloqueado_ate into v_falhas, v_bloq from public.pin_tentativas where escala_id = p_escala;
+  if v_bloq is not null and v_bloq > now() then
+    return public._erro('PIN incorreto. Depois de 5 erros seguidos, este turno ficou bloqueado por 10 minutos. Esqueceu o PIN? Fale com a coordenação.');
+  end if;
+  v_resta := 5 - coalesce(v_falhas, 0);
+  return jsonb_build_object('ok', false, 'codigo', 'pin_errado', 'erro',
+    case when v_resta <= 2
+      then format('PIN incorreto. Confira os 4 números. Atenção: mais %s erro%s e este turno fica bloqueado por 10 minutos. Esqueceu o PIN? Fale com a coordenação.',
+                  v_resta, case when v_resta > 1 then 's' else '' end)
+      else 'PIN incorreto. Confira os 4 números e tente de novo. Esqueceu o PIN? Fale com a coordenação.'
+    end);
+end $$;
+
+-- O horário está fechado pela coordenação? Devolve o motivo ('' se não tiver) ou null (aberto).
+create or replace function public._fechado(p_data date, p_local text, p_ini time, p_fim time)
+returns text language sql stable as $$
+  select coalesce(b.motivo, '')
+    from public.bloqueios b
+   where b.data = p_data
+     and (b.local is null or b.local = p_local)
+     and (b.hora_inicio is null or (b.hora_inicio = p_ini and b.hora_fim = p_fim))
+   order by (b.local is null) desc, (b.hora_inicio is null) desc, b.criado_em
+   limit 1
+$$;
+
+create or replace function public._msg_fechado(p_motivo text)
+returns jsonb language sql immutable as $$
+  select jsonb_build_object('ok', false, 'codigo', 'fechado',
+    'erro', 'Esse horário foi fechado pela coordenação'
+            || case when coalesce(p_motivo, '') <> '' then ' (' || p_motivo || ')' else '' end
+            || '. Escolha outro.')
 $$;
 
 -- Ainda tem vaga nesse local/dia/horário?
@@ -305,6 +394,7 @@ $$;
 
 -- A pessoa já escolheu o máximo de dias? Devolve null (pode) ou o erro.
 -- Outro turno num dia que a pessoa já tem não conta como dia novo.
+-- Turno fechado pela coordenação não conta (a pessoa pode escolher outro dia no lugar).
 drop function if exists public._limite_dias(text, date, uuid);
 create or replace function public._limite_dias(p_ident text, p_data date, p_ignorar uuid)
 returns jsonb language plpgsql stable as $$
@@ -316,7 +406,8 @@ begin
   if p_ident is null then return null; end if;
   select array_agg(distinct e.data order by e.data) into v_dias
     from public.escalas e join public.escala_pins p on p.escala_id = e.id
-   where public._identidade(p.matricula, p.pin_chave) = p_ident and e.id is distinct from p_ignorar;
+   where public._identidade(p.matricula, p.pin_chave) = p_ident and e.id is distinct from p_ignorar
+     and public._fechado(e.data, e.local, e.hora_inicio, e.hora_fim) is null;
   if v_dias is null or p_data = any(v_dias) or cardinality(v_dias) < v_max_dias then
     return null;
   end if;
@@ -359,6 +450,9 @@ begin
     return public._erro('A presença deste turno já foi registrada.');
   end if;
   if p_papel = 'admin' then return null; end if;
+  if public._fechado(v.data, v.local, v.hora_inicio, v.hora_fim) is not null then
+    return public._erro('Este turno foi fechado pela coordenação. Não precisa registrar presença.');
+  end if;
 
   v_faixa := public._faixa(v.data, v.hora_inicio, v.hora_fim);
   if v_agora < lower(v_faixa) - v_antecedencia then
@@ -378,20 +472,27 @@ end $$;
 -- ---------------------------------------------------------------------
 
 -- Escolher um horário livre
--- (a versão antiga, sem matrícula, é removida para ninguém conseguir pular a regra)
+-- (as versões antigas são removidas para ninguém conseguir pular as regras)
+-- p_token: acesso da coordenação (opcional). A coordenação pode inscrever alguém
+-- com um PIN diferente do que a pessoa já usa.
 drop function if exists public.reservar_turno(date, text, time, time, text, text, int);
+drop function if exists public.reservar_turno(date, text, time, time, text, text, text, int);
 create or replace function public.reservar_turno(
   p_data date, p_local text, p_inicio time, p_fim time,
-  p_nome text, p_matricula text, p_pin text, p_vagas int default 1)
+  p_nome text, p_matricula text, p_pin text, p_vagas int default 1, p_token text default null)
 returns jsonb language plpgsql security definer
 set search_path = public, extensions as $$
 declare
-  v_nome text := _limpa_nome(p_nome);
-  v_mat  text := _limpa_matricula(p_matricula);
-  v_conf jsonb;
-  v_id uuid;
+  v_nome  text := _limpa_nome(p_nome);
+  v_mat   text := _limpa_matricula(p_matricula);
+  v_local text := btrim(coalesce(p_local, ''));
+  v_conf  jsonb;
+  v_id    uuid;
   v_chave text;
   v_ident text;
+  v_outra text;
+  v_fech  text;
+  v_coord boolean := _coordenador(p_token);
 begin
   if char_length(v_nome) < 3 or char_length(v_nome) > 80 then
     return _erro('Digite seu nome (pelo menos 3 letras).');
@@ -411,24 +512,37 @@ begin
   if upper(_faixa(p_data, p_inicio, p_fim)) <= _agora_local() then
     return _erro('Esse horário já terminou.');
   end if;
+  v_fech := _fechado(p_data, v_local, p_inicio, p_fim);
+  if v_fech is not null then return _msg_fechado(v_fech); end if;
 
   v_chave := _chave_pin(p_pin);
-  v_ident := _identidade(v_mat, v_chave);
-
-  -- trava por pessoa (limite de dias), por PIN (PIN único) e por horário (vagas)
-  perform pg_advisory_xact_lock(hashtext('pessoa|' || v_ident));
+  -- trava por PIN (PIN único), por pessoa (limite de dias) e por horário (vagas), nessa ordem
   perform pg_advisory_xact_lock(hashtext('pin|' || v_chave));
-  perform pg_advisory_xact_lock(hashtext(concat_ws('|', p_data, p_local, p_inicio, p_fim)));
 
-  if not _tem_vaga(p_data, p_local, p_inicio, p_fim, p_vagas, null) then
+  -- Mesmo PIN e mesmo nome, mas outra matrícula: é a mesma pessoa, que digitou a matrícula
+  -- de outro jeito (erro de digitação, ou SURG antes da regra nova). O turno novo fica na
+  -- matrícula das inscrições anteriores, para o PIN e o limite de dias valerem juntos.
+  if not exists (select 1 from escala_pins where pin_chave = v_chave and matricula = v_mat) then
+    select p.matricula into v_outra
+      from escala_pins p join escalas e on e.id = p.escala_id
+     where p.pin_chave = v_chave and p.matricula is not null
+       and _nome_cmp(e.nome) = _nome_cmp(v_nome)
+     group by p.matricula
+     order by count(*) desc, max(e.criado_em) desc
+     limit 1;
+    if v_outra is not null then v_mat := v_outra; end if;
+  end if;
+
+  v_ident := _identidade(v_mat, v_chave);
+  perform pg_advisory_xact_lock(hashtext('pessoa|' || v_ident));
+  perform pg_advisory_xact_lock(hashtext(concat_ws('|', p_data, v_local, p_inicio, p_fim)));
+
+  if not _tem_vaga(p_data, v_local, p_inicio, p_fim, p_vagas, null) then
     return _erro('Esse horário acabou de ser preenchido por outra pessoa. Escolha outro.');
   end if;
 
-  v_conf := _limite_dias(v_ident, p_data, null);
-  if v_conf is not null then return v_conf; end if;
-
-  v_conf := _conflito(v_nome, v_ident, p_data, p_inicio, p_fim, null);
-  if v_conf is not null then return v_conf; end if;
+  -- Primeiro: o PIN é mesmo desta pessoa? (Antes do limite de dias e do conflito de horário,
+  -- para ninguém ver os dias ou o nome de outra pessoa digitando a matrícula ou o PIN dela.)
 
   -- SURG: o PIN identifica a pessoa. Se o mesmo PIN já está numa inscrição SURG com outro nome,
   -- é outra pessoa (ou a mesma digitando o nome diferente).
@@ -439,21 +553,49 @@ begin
       'erro', 'Esse PIN já está em uso com outro nome. Se o PIN é seu, escreva o nome igual ao das suas outras inscrições. Se não é, escolha outros 4 números.');
   end if;
 
+  -- SURG: o mesmo nome com outro PIN viraria uma segunda pessoa, com PIN diferente.
+  if v_mat = 'SURG' and exists (
+      select 1 from escala_pins p join escalas e on e.id = p.escala_id
+       where p.matricula = 'SURG' and p.pin_chave is distinct from v_chave and _nome_cmp(e.nome) = _nome_cmp(v_nome)) then
+    return jsonb_build_object('ok', false, 'codigo', 'pin_outro',
+      'erro', 'Já existe inscrição da SURG com esse nome e outro PIN. Se é você, use o mesmo PIN da primeira inscrição (esqueceu? a coordenação pode trocar). Se é outra pessoa com o mesmo nome, acrescente um sobrenome.');
+  end if;
+
+  -- Um PIN por pessoa: se a matrícula já tem turnos, o PIN precisa ser o mesmo.
+  -- Assim ninguém cria um PIN novo com a matrícula de outra pessoa para mexer nos turnos dela.
+  -- A coordenação pode inscrever com outro PIN (os dois passam a valer para a pessoa).
+  if not v_coord and v_mat <> 'SURG'
+     and exists (select 1 from escala_pins where matricula = v_mat)
+     and not exists (select 1 from escala_pins
+                      where matricula = v_mat
+                        and (pin_chave = v_chave
+                             or (pin_chave is null and crypt(p_pin, pin_hash) = pin_hash))) then
+    return jsonb_build_object('ok', false, 'codigo', 'pin_outro',
+      'erro', 'Essa matrícula já tem turno com outro PIN. Use o mesmo PIN que você criou na primeira inscrição. Esqueceu? A coordenação pode trocar o seu PIN.');
+  end if;
+
+  v_conf := _limite_dias(v_ident, p_data, null);
+  if v_conf is not null then return v_conf; end if;
+
+  v_conf := _conflito(v_nome, v_ident, p_data, p_inicio, p_fim, null);
+  if v_conf is not null then return v_conf; end if;
+
+  -- PIN único fica por último de propósito: só chega aqui quem realmente vai ocupar a vaga.
   -- Cada pessoa tem seu PIN: o mesmo PIN não pode ser de duas matrículas diferentes.
-  -- (Fica por último de propósito: só chega aqui quem realmente vai ocupar a vaga.)
   if exists (select 1 from escala_pins where pin_chave = v_chave and matricula is distinct from v_mat) then
     return jsonb_build_object('ok', false, 'codigo', 'pin_repetido',
       'erro', 'Esse PIN já é usado por outra pessoa. Escolha outros 4 números.');
   end if;
 
   insert into escalas (data, local, hora_inicio, hora_fim, nome)
-  values (p_data, btrim(p_local), p_inicio, p_fim, v_nome)
+  values (p_data, v_local, p_inicio, p_fim, v_nome)
   returning id into v_id;
 
   insert into escala_pins (escala_id, pin_hash, matricula, pin_chave)
   values (v_id, crypt(p_pin, gen_salt('bf')), v_mat, v_chave);
 
-  return jsonb_build_object('ok', true, 'id', v_id);
+  return jsonb_build_object('ok', true, 'id', v_id,
+    'matricula', case when v_outra is not null then v_mat end);
 end $$;
 
 -- Editar nome, dia, local ou horário
@@ -471,12 +613,14 @@ declare
   v_mat   text;
   v_chave text;
   v_ident text;
+  v_fech  text;
+  v_fechado_atual boolean;
 begin
   select * into v_atual from escalas where id = p_id;
   if not found then return _erro('Esse turno não existe mais (pode ter sido cancelado).'); end if;
 
   v_papel := _verificar(p_id, p_pin);
-  if v_papel is null or v_papel = 'bloqueado' then return _msg_pin(v_papel); end if;
+  if v_papel is null or v_papel = 'bloqueado' then return _msg_pin_turno(v_papel, p_id, p_pin); end if;
 
   if v_papel <> 'admin' and exists (select 1 from checkins where escala_id = p_id) then
     return _erro('Este turno já tem presença registrada. Só a coordenação pode alterar.');
@@ -491,10 +635,15 @@ begin
 
   v_mudou := (p_data, btrim(p_local), p_inicio, p_fim)
              is distinct from (v_atual.data, v_atual.local, v_atual.hora_inicio, v_atual.hora_fim);
+  -- turno fechado pela coordenação: a pessoa pode sair dele mesmo perto do horário
+  v_fechado_atual := _fechado(v_atual.data, v_atual.local, v_atual.hora_inicio, v_atual.hora_fim) is not null;
 
   if v_mudou then
+    v_fech := _fechado(p_data, btrim(p_local), p_inicio, p_fim);
+    if v_fech is not null then return _msg_fechado(v_fech); end if;
     if v_papel <> 'admin' then
-      if lower(_faixa(v_atual.data, v_atual.hora_inicio, v_atual.hora_fim)) - _prazo_troca() <= _agora_local() then
+      if not v_fechado_atual
+         and lower(_faixa(v_atual.data, v_atual.hora_inicio, v_atual.hora_fim)) - _prazo_troca() <= _agora_local() then
         return _msg_prazo('trocar');
       end if;
       if upper(_faixa(p_data, p_inicio, p_fim)) <= _agora_local() then
@@ -544,13 +693,15 @@ begin
   if not found then return _erro('Esse turno não existe mais.'); end if;
 
   v_papel := _verificar(p_id, p_pin);
-  if v_papel is null or v_papel = 'bloqueado' then return _msg_pin(v_papel); end if;
+  if v_papel is null or v_papel = 'bloqueado' then return _msg_pin_turno(v_papel, p_id, p_pin); end if;
 
   if v_papel <> 'admin' then
     if exists (select 1 from checkins where escala_id = p_id) then
       return _erro('Este turno já tem presença registrada. Só a coordenação pode cancelar.');
     end if;
-    if lower(_faixa(v_atual.data, v_atual.hora_inicio, v_atual.hora_fim)) - _prazo_troca() <= _agora_local() then
+    -- turno fechado pela coordenação: pode cancelar mesmo perto do horário
+    if _fechado(v_atual.data, v_atual.local, v_atual.hora_inicio, v_atual.hora_fim) is null
+       and lower(_faixa(v_atual.data, v_atual.hora_inicio, v_atual.hora_fim)) - _prazo_troca() <= _agora_local() then
       return _msg_prazo('cancelar');
     end if;
   end if;
@@ -572,7 +723,7 @@ begin
   select * into v from escalas where id = p_id;
   if not found then return _erro('Esse turno não existe mais.'); end if;
   v_papel := _verificar(p_id, p_pin);
-  if v_papel is null or v_papel = 'bloqueado' then return _msg_pin(v_papel); end if;
+  if v_papel is null or v_papel = 'bloqueado' then return _msg_pin_turno(v_papel, p_id, p_pin); end if;
   v_err := _checa_checkin(p_id, v_papel);
   if v_err is not null then return v_err; end if;
   return jsonb_build_object('ok', true, 'papel', v_papel, 'nome', v.nome, 'local', v.local,
@@ -602,7 +753,7 @@ begin
     return _erro('Esse turno não existe mais.');
   end if;
   v_papel := _verificar(p_id, p_pin);
-  if v_papel is null or v_papel = 'bloqueado' then return _msg_pin(v_papel); end if;
+  if v_papel is null or v_papel = 'bloqueado' then return _msg_pin_turno(v_papel, p_id, p_pin); end if;
   v_err := _checa_checkin(p_id, v_papel);
   if v_err is not null then return v_err; end if;
 
@@ -653,7 +804,7 @@ begin
       return case when coalesce(p_token, '') <> '' then _sessao_expirada() else _erro('Digite o PIN.') end;
     end if;
     v_papel := _verificar(p_escala, p_pin);
-    if v_papel is null or v_papel = 'bloqueado' then return _msg_pin(v_papel); end if;
+    if v_papel is null or v_papel = 'bloqueado' then return _msg_pin_turno(v_papel, p_escala, p_pin); end if;
   end if;
   select * into v_f from checkin_fotos where escala_id = p_escala;
   if not found then return _erro('Esse turno não tem foto de presença.'); end if;
@@ -725,6 +876,106 @@ begin
       left join checkin_fotos f on f.escala_id = e.id), '[]'::jsonb));
 end $$;
 
+-- Coordenação: fechar um dia inteiro, um brinquedo no dia ou um turno (brinquedo não vai rodar).
+-- p_local vazio = os dois brinquedos; p_inicio/p_fim vazios = o dia todo.
+-- Ninguém é apagado: quem já estava inscrito continua na escala, com o aviso de turno
+-- fechado, e pode cancelar ou trocar sem o prazo de 24 horas.
+create or replace function public.fechar_turnos(p_token text, p_data date, p_local text default null,
+                                                p_inicio time default null, p_fim time default null,
+                                                p_motivo text default null)
+returns jsonb language plpgsql security definer
+set search_path = public, extensions as $$
+declare
+  v_local  text := nullif(btrim(coalesce(p_local, '')), '');
+  v_motivo text := nullif(left(_limpa_nome(p_motivo), 80), '');
+  v_id     uuid;
+  v_n      int;
+begin
+  if not _coordenador(p_token) then return _sessao_expirada(); end if;
+  if p_data is null then return _erro('Escolha o dia.'); end if;
+  if (p_inicio is null) <> (p_fim is null) or (p_inicio is not null and p_inicio = p_fim) then
+    return _erro('Horário inválido.');
+  end if;
+  if char_length(coalesce(v_local, '')) > 60 then return _erro('Brinquedo inválido.'); end if;
+
+  select id into v_id from bloqueios
+   where data = p_data and local is not distinct from v_local
+     and hora_inicio is not distinct from p_inicio and hora_fim is not distinct from p_fim
+   limit 1;
+  if v_id is null then
+    insert into bloqueios (data, local, hora_inicio, hora_fim, motivo)
+    values (p_data, v_local, p_inicio, p_fim, v_motivo)
+    returning id into v_id;
+  else
+    update bloqueios set motivo = v_motivo where id = v_id;
+  end if;
+
+  select count(*) into v_n from escalas e
+   where e.data = p_data and (v_local is null or e.local = v_local)
+     and (p_inicio is null or (e.hora_inicio = p_inicio and e.hora_fim = p_fim));
+  return jsonb_build_object('ok', true, 'id', v_id, 'inscritos', v_n);
+end $$;
+
+-- Coordenação: reabrir o que foi fechado.
+create or replace function public.reabrir_turnos(p_token text, p_id uuid)
+returns jsonb language plpgsql security definer
+set search_path = public, extensions as $$
+begin
+  if not _coordenador(p_token) then return _sessao_expirada(); end if;
+  delete from bloqueios where id = p_id;
+  return jsonb_build_object('ok', true);
+end $$;
+
+-- Coordenação: trocar o PIN de quem esqueceu. Vale para todos os turnos da pessoa
+-- (mesma matrícula; na SURG, mesmo PIN ou mesmo nome) e tira o bloqueio por erros.
+-- O PIN novo não pode ser de outra pessoa.
+create or replace function public.redefinir_pin(p_token text, p_escala uuid, p_pin text)
+returns jsonb language plpgsql security definer
+set search_path = public, extensions as $$
+declare
+  v_nome  text;
+  v_mat   text;
+  v_chave text;
+  v_nova  text;
+  v_ids   uuid[];
+  v_dias  text;
+begin
+  if not _coordenador(p_token) then return _sessao_expirada(); end if;
+  if coalesce(p_pin, '') !~ '^[0-9]{4}$' then return _erro('O PIN precisa ter exatamente 4 números.'); end if;
+  select nome into v_nome from escalas where id = p_escala;
+  if not found then return _erro('Esse turno não existe mais.'); end if;
+  select matricula, pin_chave into v_mat, v_chave from escala_pins where escala_id = p_escala;
+
+  v_nova := _chave_pin(p_pin);
+  perform pg_advisory_xact_lock(hashtext('pin|' || v_nova));
+  perform pg_advisory_xact_lock(hashtext('pessoa|' || coalesce(_identidade(v_mat, v_chave), p_escala::text)));
+
+  select array_agg(e.id) into v_ids
+    from escalas e left join escala_pins p on p.escala_id = e.id
+   where e.id = p_escala
+      or (v_mat is not null and v_mat <> 'SURG' and p.matricula = v_mat)
+      or (v_mat = 'SURG' and p.matricula = 'SURG'
+          and ((v_chave is not null and p.pin_chave = v_chave) or _nome_cmp(e.nome) = _nome_cmp(v_nome)));
+
+  if exists (select 1 from escala_pins where pin_chave = v_nova and not (escala_id = any(v_ids))) then
+    return jsonb_build_object('ok', false, 'codigo', 'pin_repetido',
+      'erro', 'Esse PIN já é usado por outra pessoa. Escolha outros 4 números.');
+  end if;
+
+  update escala_pins set pin_hash = crypt(p_pin, gen_salt('bf')), pin_chave = v_nova
+   where escala_id = any(v_ids);
+  -- turno que entrou direto pelo banco, sem PIN: passa a ter
+  insert into escala_pins (escala_id, pin_hash, matricula, pin_chave)
+  select x, crypt(p_pin, gen_salt('bf')), null, v_nova
+    from unnest(v_ids) x
+   where not exists (select 1 from escala_pins where escala_id = x);
+  delete from pin_tentativas where escala_id = any(v_ids);
+
+  select string_agg(to_char(d, 'DD/MM'), ', ' order by d) into v_dias
+    from (select distinct data as d from escalas where id = any(v_ids)) x;
+  return jsonb_build_object('ok', true, 'nome', v_nome, 'turnos', cardinality(v_ids), 'dias', v_dias);
+end $$;
+
 -- Definir/trocar o PIN da coordenação (só pelo SQL Editor)
 create or replace function public.definir_pin_admin(p_pin text)
 returns text language plpgsql security definer
@@ -758,6 +1009,9 @@ alter function public._identidade(text, text)                      set search_pa
 alter function public._nome_cmp(text)                              set search_path = public;
 alter function public._prazo_troca()                               set search_path = public;
 alter function public._msg_prazo(text)                             set search_path = public;
+alter function public._msg_pin_turno(text, uuid, text)             set search_path = public;
+alter function public._fechado(date, text, time, time)             set search_path = public;
+alter function public._msg_fechado(text)                           set search_path = public;
 
 revoke all on function public._faixa(date, time, time)                         from public, anon, authenticated;
 revoke all on function public._agora_local()                                   from public, anon, authenticated;
@@ -777,9 +1031,12 @@ revoke all on function public._identidade(text, text)                          f
 revoke all on function public._nome_cmp(text)                                  from public, anon, authenticated;
 revoke all on function public._prazo_troca()                                   from public, anon, authenticated;
 revoke all on function public._msg_prazo(text)                                 from public, anon, authenticated;
+revoke all on function public._msg_pin_turno(text, uuid, text)                 from public, anon, authenticated;
+revoke all on function public._fechado(date, text, time, time)                 from public, anon, authenticated;
+revoke all on function public._msg_fechado(text)                               from public, anon, authenticated;
 revoke all on function public.definir_pin_admin(text)                          from public, anon, authenticated;
 
-revoke all on function public.reservar_turno(date, text, time, time, text, text, text, int)  from public;
+revoke all on function public.reservar_turno(date, text, time, time, text, text, text, int, text) from public;
 revoke all on function public.editar_turno(uuid, text, date, text, time, time, text, int)    from public;
 revoke all on function public.cancelar_turno(uuid, text)                                     from public;
 revoke all on function public.conferir_checkin(uuid, text)                                   from public;
@@ -789,8 +1046,11 @@ revoke all on function public.entrar_coordenacao(text)                          
 revoke all on function public.sair_coordenacao(text)                                           from public;
 revoke all on function public.fotos_do_dia(text, date)                                         from public;
 revoke all on function public.lista_coordenacao(text)                                          from public;
+revoke all on function public.fechar_turnos(text, date, text, time, time, text)               from public;
+revoke all on function public.reabrir_turnos(text, uuid)                                       from public;
+revoke all on function public.redefinir_pin(text, uuid, text)                                  from public;
 
-grant execute on function public.reservar_turno(date, text, time, time, text, text, text, int) to anon, authenticated;
+grant execute on function public.reservar_turno(date, text, time, time, text, text, text, int, text) to anon, authenticated;
 grant execute on function public.editar_turno(uuid, text, date, text, time, time, text, int) to anon, authenticated;
 grant execute on function public.cancelar_turno(uuid, text)                                  to anon, authenticated;
 grant execute on function public.conferir_checkin(uuid, text)                                to anon, authenticated;
@@ -800,6 +1060,9 @@ grant execute on function public.entrar_coordenacao(text)                       
 grant execute on function public.sair_coordenacao(text)                                        to anon, authenticated;
 grant execute on function public.fotos_do_dia(text, date)                                      to anon, authenticated;
 grant execute on function public.lista_coordenacao(text)                                       to anon, authenticated;
+grant execute on function public.fechar_turnos(text, date, text, time, time, text)            to anon, authenticated;
+grant execute on function public.reabrir_turnos(text, uuid)                                    to anon, authenticated;
+grant execute on function public.redefinir_pin(text, uuid, text)                               to anon, authenticated;
 
 
 -- ---------------------------------------------------------------------
@@ -824,6 +1087,10 @@ begin
   end;
   begin
     alter publication supabase_realtime add table public.checkins;
+  exception when duplicate_object then null;
+  end;
+  begin
+    alter publication supabase_realtime add table public.bloqueios;
   exception when duplicate_object then null;
   end;
 end $$;
